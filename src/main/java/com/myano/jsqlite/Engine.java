@@ -137,7 +137,10 @@ final class Engine {
     if (!TableSidecars.listed(path).isEmpty()) {
       mountSidecars();
     }
-    bindRatioMeta();
+    // Only refresh meta paths — do NOT re-queue ratio analyze on every persist.
+    // Re-scheduling raced FileImage reads against the next autocommit rewrite and
+    // hung Tomcat in fillWindow (zero-read spin / corrupt windowBuf).
+    bindRatioMetaDirsOnly();
   }
 
   boolean tryEnterRead(long busyTimeoutMs) {
@@ -325,6 +328,11 @@ final class Engine {
   }
 
   void bindRatioMeta() {
+    bindRatioMetaDirsOnly();
+    scheduleRatioAnalyze();
+  }
+
+  void bindRatioMetaDirsOnly() {
     if (path == null) {
       return;
     }
@@ -335,7 +343,6 @@ final class Engine {
         table.setRatioMetaDir(dir);
       }
     }
-    scheduleRatioAnalyze();
   }
 
   /**

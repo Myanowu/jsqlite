@@ -11,8 +11,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -102,11 +104,11 @@ public final class SqliteTableStreamer {
         int root;
         String sql = e.sql;
         if (e.name.equalsIgnoreCase(tableName)) {
-          root = copyTree(out, srcImage, pageSize, replacement.rootPage);
+          root = copyTree(out, srcImage, pageSize, replacement.rootPage, new HashMap<>());
           sql = replacement.sql != null ? replacement.sql : sql;
           replaced = true;
         } else if (e.rootPage > 1) {
-          root = copyTree(out, destImage, pageSize, e.rootPage);
+          root = copyTree(out, destImage, pageSize, e.rootPage, new HashMap<>());
         } else {
           int page = out.allocate();
           writeLeaf(out.page(page), List.of(), 0, out);
@@ -115,7 +117,7 @@ public final class SqliteTableStreamer {
         master.add(new MasterRow("table", e.name, e.table, root, sql));
       }
       if (!replaced) {
-        int root = copyTree(out, srcImage, pageSize, replacement.rootPage);
+        int root = copyTree(out, srcImage, pageSize, replacement.rootPage, new HashMap<>());
         master.add(
             new MasterRow(
                 "table", replacement.name, replacement.table, root, replacement.sql));
@@ -373,32 +375,52 @@ public final class SqliteTableStreamer {
     return groups;
   }
 
-  private static int copyTree(Image image, DbImage source, int pageSize, int srcPage) {
+  private static int copyTree(
+      Image image, DbImage source, int pageSize, int srcPage, Map<Integer, Integer> seen) {
+    Integer cached = seen.get(srcPage);
+    if (cached != null) {
+      return cached;
+    }
     long pageCount = source.byteLength() / pageSize;
     if (srcPage < 1 || srcPage > pageCount) {
       throw new SqlException("copyTree page " + srcPage + " outside database (" + pageCount + ")");
     }
     int dest = image.allocate();
+    seen.put(srcPage, dest);
     byte[] page = image.page(dest);
     source.copyTo((long) (srcPage - 1) * pageSize, page, 0, pageSize);
     int type = page[0] & 0xff;
     if (type == 0x05) {
       int cells = u16(page, 3);
+      int headerEnd = 12 + cells * 2;
+      if (headerEnd > pageSize) {
+        throw new SqlException("copyTree interior cell count " + cells + " overflows page " + srcPage);
+      }
       for (int i = 0; i < cells; i++) {
         int cell = u16(page, 12 + i * 2);
+        if (cell < headerEnd || cell + 4 > pageSize) {
+          throw new SqlException("copyTree bad interior cell ptr " + cell + " on page " + srcPage);
+        }
         int child = u32(page, cell);
-        putU32(page, cell, copyTree(image, source, pageSize, child));
+        putU32(page, cell, copyTree(image, source, pageSize, child, seen));
       }
       int right = u32(page, 8);
-      putU32(page, 8, copyTree(image, source, pageSize, right));
+      putU32(page, 8, copyTree(image, source, pageSize, right, seen));
       return dest;
     }
     if (type != 0x0d) {
       throw new SqlException("unsupported btree page type " + type + " while copying");
     }
     int cells = u16(page, 3);
+    int headerEnd = 8 + cells * 2;
+    if (headerEnd > pageSize) {
+      throw new SqlException("copyTree leaf cell count " + cells + " overflows page " + srcPage);
+    }
     for (int i = 0; i < cells; i++) {
       int cell = u16(page, 8 + i * 2);
+      if (cell < headerEnd || cell >= pageSize) {
+        throw new SqlException("copyTree bad leaf cell ptr " + cell + " on page " + srcPage);
+      }
       rewriteOverflow(image, source, pageSize, page, cell);
     }
     return dest;

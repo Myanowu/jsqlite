@@ -97,10 +97,19 @@ public final class Database implements AutoCloseable {
       return;
     }
     if (autoCommit) {
+      // Enabling auto-commit ends a manual transaction. Only rewrite the DB file when
+      // there are uncommitted writes. Hibernate/Druid always call setAutoCommit(true)
+      // on pool recycle after commit(); a second full-file persist is redundant and
+      // can hang for minutes on larger embed databases (Btree.copyTree).
       enterWrite();
       try {
-        engine.catalog.commitTransaction();
-        persist(true);
+        boolean hadWrites = uncommittedWrite;
+        if (hadWrites || engine.catalog.transactionOpen()) {
+          engine.catalog.commitTransaction();
+        }
+        if (hadWrites) {
+          persist(true);
+        }
       } finally {
         uncommittedWrite = false;
         leave();
@@ -120,8 +129,12 @@ public final class Database implements AutoCloseable {
     }
     enterWrite();
     try {
+      boolean hadWrites = uncommittedWrite;
       engine.catalog.commitTransaction();
-      persist(true);
+      // Read-only transactions (SELECT-only) must not force a full-file rewrite.
+      if (hadWrites) {
+        persist(true);
+      }
     } finally {
       uncommittedWrite = false;
       leave();

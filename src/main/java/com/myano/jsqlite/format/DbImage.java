@@ -110,7 +110,7 @@ public interface DbImage {
     }
 
     @Override
-    public byte get(long index) {
+    public synchronized byte get(long index) {
       if (index < 0 || index >= size) {
         throw new SqlException("short read at " + index);
       }
@@ -119,27 +119,22 @@ public interface DbImage {
     }
 
     @Override
-    public void copyTo(long srcPos, byte[] dest, int destPos, int length) {
+    public synchronized void copyTo(long srcPos, byte[] dest, int destPos, int length) {
       if (length <= 0) {
         return;
       }
       if (srcPos < 0 || srcPos + length > size) {
         throw new SqlException("short read at " + srcPos);
       }
-      // Small / window-local copies stay in the cache; large spans read the channel once.
-      if (length <= WINDOW) {
-        long end = srcPos + length;
-        if (windowBase >= 0 && srcPos >= windowBase && end <= windowBase + windowLen) {
-          System.arraycopy(window, (int) (srcPos - windowBase), dest, destPos, length);
-          return;
-        }
-        if (length <= WINDOW / 4) {
-          fillWindow(srcPos);
-          if (srcPos >= windowBase && end <= windowBase + windowLen) {
-            System.arraycopy(window, (int) (srcPos - windowBase), dest, destPos, length);
-            return;
-          }
-        }
+      // Window cache only for tiny reads. Page-sized copyTree spans go straight to the
+      // channel so a concurrent fillWindow cannot corrupt windowBuf mid-copy.
+      long end = srcPos + length;
+      if (length <= 64
+          && windowBase >= 0
+          && srcPos >= windowBase
+          && end <= windowBase + windowLen) {
+        System.arraycopy(window, (int) (srcPos - windowBase), dest, destPos, length);
+        return;
       }
       try {
         ByteBuffer buf = ByteBuffer.wrap(dest, destPos, length);
@@ -148,6 +143,16 @@ public interface DbImage {
           int n = channel.read(buf, srcPos + total);
           if (n < 0) {
             throw new SqlException("short read at " + srcPos);
+          }
+          if (n == 0) {
+            throw new SqlException(
+                "zero read at "
+                    + (srcPos + total)
+                    + " (remaining="
+                    + buf.remaining()
+                    + ", fileSize="
+                    + channel.size()
+                    + ")");
           }
           total += n;
         }
@@ -171,6 +176,16 @@ public interface DbImage {
           if (n < 0) {
             throw new SqlException("short read at " + base);
           }
+          if (n == 0) {
+            throw new SqlException(
+                "zero read at "
+                    + (base + total)
+                    + " (remaining="
+                    + windowBuf.remaining()
+                    + ", fileSize="
+                    + channel.size()
+                    + ")");
+          }
           total += n;
         }
       } catch (IOException ex) {
@@ -181,7 +196,7 @@ public interface DbImage {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
       try {
         channel.close();
       } catch (IOException ignored) {

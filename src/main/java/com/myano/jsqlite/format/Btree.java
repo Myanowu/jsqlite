@@ -8,9 +8,11 @@ import com.myano.jsqlite.store.TableInfo;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -45,7 +47,7 @@ public final class Btree {
       } else {
         int sourceRoot = table.sourceRootPage();
         if (source != null && sourceRoot > 0 && pageSize == Pager.PAGE_SIZE) {
-          root = copyTree(image, source, pageSize, sourceRoot);
+          root = copyTree(image, source, pageSize, sourceRoot, new HashMap<>());
         } else {
           root = writeTable(image, cells(table));
         }
@@ -75,7 +77,7 @@ public final class Btree {
       throw new SqlException("table " + tableName + " has no data root to extract");
     }
     Image image = new Image();
-    int root = copyTree(image, source, pageSize, entry.root);
+    int root = copyTree(image, source, pageSize, entry.root, new HashMap<>());
     writeMaster(image, List.of(new MasterRow("table", entry.name, entry.name, root, entry.sql)));
     SqliteHeader.putU32(image.page(1), 28, image.pages.size());
     return image.toArray();
@@ -125,7 +127,7 @@ public final class Btree {
         root = image.allocate();
         writeLeaf(image.page(root), List.of(), 0, image);
       } else {
-        root = copyTree(image, source, pageSize, entry.root);
+        root = copyTree(image, source, pageSize, entry.root, new HashMap<>());
       }
       out.add(new MasterRow(entry.type, entry.name, entry.table, root, entry.sql));
     }
@@ -258,32 +260,57 @@ public final class Btree {
     return (value << 8) | (file.get(cursor[0]++) & 0xff);
   }
 
-  private static int copyTree(Image image, DbImage source, int pageSize, int srcPage) {
+  /**
+   * Copy a table btree, remapping page numbers into {@code image}. {@code seen} memoizes
+   * src→dest so shared/cyclic pointers (corrupt or overlapping) cannot explode into an
+   * unbounded allocate/copy loop — previously that hung Tomcat for minutes at 100% CPU.
+   */
+  private static int copyTree(
+      Image image, DbImage source, int pageSize, int srcPage, Map<Integer, Integer> seen) {
+    Integer cached = seen.get(srcPage);
+    if (cached != null) {
+      return cached;
+    }
     long pageCount = source.byteLength() / pageSize;
     if (srcPage < 1 || srcPage > pageCount) {
       throw new SqlException("copyTree page " + srcPage + " outside database (" + pageCount + ")");
     }
     int dest = image.allocate();
+    seen.put(srcPage, dest);
     byte[] page = image.page(dest);
     source.copyTo((long) (srcPage - 1) * pageSize, page, 0, pageSize);
     int type = page[0] & 0xff;
     if (type == 0x05) {
       int cells = u16(page, 3);
+      int headerEnd = 12 + cells * 2;
+      if (headerEnd > pageSize) {
+        throw new SqlException("copyTree interior cell count " + cells + " overflows page " + srcPage);
+      }
       for (int i = 0; i < cells; i++) {
         int cell = u16(page, 12 + i * 2);
+        if (cell < headerEnd || cell + 4 > pageSize) {
+          throw new SqlException("copyTree bad interior cell ptr " + cell + " on page " + srcPage);
+        }
         int child = u32(page, cell);
-        putU32(page, cell, copyTree(image, source, pageSize, child));
+        putU32(page, cell, copyTree(image, source, pageSize, child, seen));
       }
       int right = u32(page, 8);
-      putU32(page, 8, copyTree(image, source, pageSize, right));
+      putU32(page, 8, copyTree(image, source, pageSize, right, seen));
       return dest;
     }
     if (type != 0x0d) {
       throw new SqlException("unsupported btree page type " + type + " while copying");
     }
     int cells = u16(page, 3);
+    int headerEnd = 8 + cells * 2;
+    if (headerEnd > pageSize) {
+      throw new SqlException("copyTree leaf cell count " + cells + " overflows page " + srcPage);
+    }
     for (int i = 0; i < cells; i++) {
       int cell = u16(page, 8 + i * 2);
+      if (cell < headerEnd || cell >= pageSize) {
+        throw new SqlException("copyTree bad leaf cell ptr " + cell + " on page " + srcPage);
+      }
       rewriteOverflow(image, source, pageSize, page, cell);
     }
     return dest;

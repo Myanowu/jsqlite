@@ -450,4 +450,30 @@ class PlatformCompatTest {
       }
     }
   }
+
+  @Test
+  void hibernatePoolRecycleSetAutoCommitDoesNotRewriteAfterCommit() throws Exception {
+    Path file = Files.createTempDirectory("jsqlite-recycle").resolve("mdtdb.db");
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file)) {
+      connection.createStatement().executeUpdate(
+          "CREATE TABLE PUBLIC.T_MDT_CONF_ENTITY (ID TEXT PRIMARY KEY, VALUE TEXT)");
+      connection.setAutoCommit(false);
+      for (int i = 0; i < 200; i++) {
+        connection.createStatement().executeUpdate(
+            "INSERT INTO PUBLIC.T_MDT_CONF_ENTITY VALUES ('k" + i + "', 'v" + i + "')");
+      }
+      connection.commit();
+      // Druid recycle after Hibernate commit: setAutoCommit(true) must not redo full-file persist.
+      long start = System.nanoTime();
+      connection.setAutoCommit(true);
+      assertTrue(
+          System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(200),
+          "setAutoCommit(true) after commit must not rewrite the whole database");
+      try (ResultSet result =
+          connection.createStatement().executeQuery("SELECT COUNT(*) FROM PUBLIC.T_MDT_CONF_ENTITY")) {
+        assertTrue(result.next());
+        assertEquals(200, result.getInt(1));
+      }
+    }
+  }
 }

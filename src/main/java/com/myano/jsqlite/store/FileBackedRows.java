@@ -169,10 +169,28 @@ public final class FileBackedRows {
         return number;
       }
       if (value instanceof String text) {
-        return Long.parseLong(text);
+        return parseIntegerText(tableName, column.name(), text);
       }
       if (value instanceof Number number) {
         return number.longValue();
+      }
+      if (value instanceof Boolean flag) {
+        return flag ? 1L : 0L;
+      }
+      // Quartz BOOLEAN columns and legacy rows sometimes land as UTF-8 "0"/"1" bytes,
+      // or a single 0/1 byte. Coerce instead of failing the whole table scan.
+      if (value instanceof byte[] raw) {
+        if (raw.length == 1 && (raw[0] == 0 || raw[0] == 1)) {
+          return (long) raw[0];
+        }
+        String text = new String(raw, StandardCharsets.UTF_8).trim();
+        if (!text.isEmpty()) {
+          try {
+            return parseIntegerText(tableName, column.name(), text);
+          } catch (SqlException ignored) {
+            // fall through
+          }
+        }
       }
       throw new SqlException("type mismatch for " + tableName + "." + column.name());
     }
@@ -208,6 +226,20 @@ public final class FileBackedRows {
       return new String(raw, StandardCharsets.UTF_8);
     }
     return String.valueOf(value);
+  }
+
+  private static long parseIntegerText(String table, String column, String text) {
+    if ("true".equalsIgnoreCase(text) || "t".equalsIgnoreCase(text) || "yes".equalsIgnoreCase(text)) {
+      return 1L;
+    }
+    if ("false".equalsIgnoreCase(text) || "f".equalsIgnoreCase(text) || "no".equalsIgnoreCase(text)) {
+      return 0L;
+    }
+    try {
+      return Long.parseLong(text);
+    } catch (NumberFormatException ex) {
+      throw new SqlException("type mismatch for " + table + "." + column);
+    }
   }
 
   private int u16(long offset) {
