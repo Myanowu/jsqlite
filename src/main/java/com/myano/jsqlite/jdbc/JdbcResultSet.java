@@ -12,7 +12,8 @@ import java.util.List;
 final class JdbcResultSet {
   private final Database database;
   private final List<String> columns;
-  private final List<Row> rows;
+  /** Cleared on {@code close()} so large SELECT materializations can be GC'd promptly. */
+  private List<Row> rows;
   private int cursor = -1;
   private boolean wasNull;
   private boolean closed;
@@ -28,13 +29,15 @@ final class JdbcResultSet {
   }
 
   static ResultSet create(Database database, List<String> columns, List<Row> rows) {
-    JdbcResultSet result = new JdbcResultSet(database, List.copyOf(columns), List.copyOf(rows));
+    // Shallow copy of the row list only — cell values stay shared with Outcome until Statement closes.
+    JdbcResultSet result = new JdbcResultSet(database, List.copyOf(columns), new java.util.ArrayList<>(rows));
     return JdbcProxy.create(ResultSet.class, result::call);
   }
 
   private Object call(Method method, Object[] args) throws SQLException {
     if (method.getName().equals("close") && args.length == 0) {
       closed = true;
+      rows = List.of();
       return null;
     }
     if (method.getName().equals("isClosed") && args.length == 0) {

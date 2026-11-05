@@ -57,6 +57,10 @@ final class JdbcStatement {
     if (method.getName().equals("close") && args.length == 0) {
       closed = true;
       outcome = null;
+      preparedBatch.clear();
+      statementBatch.clear();
+      Arrays.fill(parameters, null);
+      Arrays.fill(bound, false);
       return null;
     }
     if (method.getName().equals("isClosed") && args.length == 0) {

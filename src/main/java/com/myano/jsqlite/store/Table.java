@@ -643,6 +643,65 @@ public final class Table {
       expanded[old.length] = fill;
       rows.set(i, expanded);
     }
+    // Persistable schema: sqlite_master is written from this.sql on checkpoint.
+    this.sql = rebuildCreateSql();
+  }
+
+  /** Rebuild CREATE TABLE text so ADD COLUMN survives reopen / WAL fold. */
+  private String rebuildCreateSql() {
+    StringBuilder sb = new StringBuilder("CREATE TABLE ").append(name).append(" (");
+    for (int i = 0; i < columns.size(); i++) {
+      if (i > 0) {
+        sb.append(", ");
+      }
+      Column c = columns.get(i);
+      sb.append(c.name()).append(" ").append(c.type().name());
+      if (c.primaryKey() && c.type() == ColumnType.INTEGER) {
+        sb.append(" PRIMARY KEY");
+        if (c.autoincrement()) {
+          sb.append(" AUTOINCREMENT");
+        }
+      } else {
+        if (c.notNull()) {
+          sb.append(" NOT NULL");
+        }
+        if (c.unique()) {
+          sb.append(" UNIQUE");
+        }
+        if (c.hasDefault()) {
+          sb.append(" DEFAULT ").append(formatDefault(c));
+        }
+      }
+    }
+    if (primaryKey.length > 1
+        || (primaryKey.length == 1
+            && !(columns.get(primaryKey[0]).primaryKey()
+                && columns.get(primaryKey[0]).type() == ColumnType.INTEGER))) {
+      sb.append(", PRIMARY KEY (");
+      for (int i = 0; i < primaryKey.length; i++) {
+        if (i > 0) {
+          sb.append(", ");
+        }
+        sb.append(columns.get(primaryKey[i]).name());
+      }
+      sb.append(")");
+    }
+    sb.append(")");
+    return sb.toString();
+  }
+
+  private static String formatDefault(Column c) {
+    if (c.defaultNow()) {
+      return "CURRENT_TIMESTAMP";
+    }
+    Object v = c.defaultValue();
+    if (v == null) {
+      return "NULL";
+    }
+    if (v instanceof Number || v instanceof Boolean) {
+      return String.valueOf(v);
+    }
+    return "'" + String.valueOf(v).replace("'", "''") + "'";
   }
 
   void addUnique(int[] keyColumns, int partialColumn) {
