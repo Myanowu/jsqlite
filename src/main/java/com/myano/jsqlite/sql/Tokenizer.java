@@ -75,6 +75,9 @@ public final class Tokenizer {
       Map.entry("MAX", TokenType.MAX),
       Map.entry("SUM", TokenType.SUM),
       Map.entry("ABS", TokenType.ABS),
+      Map.entry("RTRIM", TokenType.RTRIM),
+      Map.entry("LTRIM", TokenType.LTRIM),
+      Map.entry("GETDATE", TokenType.GETDATE),
       Map.entry("HAVING", TokenType.HAVING),
       Map.entry("REFERENCES", TokenType.REFERENCES),
       Map.entry("FOREIGN", TokenType.FOREIGN),
@@ -112,7 +115,19 @@ public final class Tokenizer {
         pos++;
         continue;
       }
-      if (c == '-' && pos + 1 < sql.length() && Character.isDigit(sql.charAt(pos + 1))) {
+      if (c == '-' && pos + 1 < sql.length() && sql.charAt(pos + 1) == '-') {
+        skipLineComment();
+        continue;
+      }
+      if (c == '/' && pos + 1 < sql.length() && sql.charAt(pos + 1) == '*') {
+        skipBlockComment();
+        continue;
+      }
+      if (c == '-'
+          && pos + 1 < sql.length()
+          && Character.isDigit(sql.charAt(pos + 1))
+          && isPrefixPosition(tokens)) {
+        // Negative literal (-5, -0.25). After a value it is binary subtraction instead.
         tokens.add(readNumber());
         continue;
       }
@@ -136,6 +151,40 @@ public final class Tokenizer {
     }
     tokens.add(Token.eof(pos));
     return tokens;
+  }
+
+  /**
+   * True when a {@code -} here starts a value (negative literal) rather than binary subtraction:
+   * nothing before it, or the previous token cannot end a value expression.
+   */
+  private static boolean isPrefixPosition(List<Token> tokens) {
+    if (tokens.isEmpty()) {
+      return true;
+    }
+    return switch (tokens.get(tokens.size() - 1).type()) {
+      case IDENT, NUMBER, FLOAT, STRING, PARAM, RPAREN, NULL, TRUE, FALSE, END -> false;
+      default -> true;
+    };
+  }
+
+  private void skipLineComment() {
+    pos += 2;
+    while (pos < sql.length() && sql.charAt(pos) != '\n') {
+      pos++;
+    }
+  }
+
+  private void skipBlockComment() {
+    int start = pos;
+    pos += 2;
+    while (pos + 1 < sql.length()) {
+      if (sql.charAt(pos) == '*' && sql.charAt(pos + 1) == '/') {
+        pos += 2;
+        return;
+      }
+      pos++;
+    }
+    throw new SqlException("unterminated comment at offset " + start + ": " + SqlText.snippet(sql));
   }
 
   private Token readIdent() {
@@ -184,6 +233,16 @@ public final class Tokenizer {
     }
     while (pos < sql.length() && Character.isDigit(sql.charAt(pos))) {
       pos++;
+    }
+    if (pos + 1 < sql.length()
+        && sql.charAt(pos) == '.'
+        && Character.isDigit(sql.charAt(pos + 1))) {
+      pos++;
+      while (pos < sql.length() && Character.isDigit(sql.charAt(pos))) {
+        pos++;
+      }
+      String text = sql.substring(start, pos);
+      return Token.decimal(text, Double.parseDouble(text), start);
     }
     String text = sql.substring(start, pos);
     try {
@@ -246,6 +305,9 @@ public final class Tokenizer {
     pos++;
     TokenType type = switch (c) {
       case '*' -> TokenType.STAR;
+      case '+' -> TokenType.PLUS;
+      case '-' -> TokenType.MINUS;
+      case '/' -> TokenType.SLASH;
       case '(' -> TokenType.LPAREN;
       case ')' -> TokenType.RPAREN;
       case ',' -> TokenType.COMMA;

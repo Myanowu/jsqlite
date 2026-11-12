@@ -126,6 +126,8 @@ class JdbcContractTest {
         statement.executeUpdate("INSERT INTO ts VALUES ('2020-01-02 03:04:05.1234567')");
         statement.executeUpdate("INSERT INTO ts VALUES ('1600000000')");
         statement.executeUpdate("INSERT INTO ts VALUES ('1600000000000')");
+        statement.executeUpdate("INSERT INTO ts VALUES ('2026-10-22')");
+        statement.executeUpdate("INSERT INTO ts VALUES ('2020-01-02T03:04:05')");
         statement.executeUpdate("CREATE TABLE n (v INTEGER)");
         statement.executeUpdate("INSERT INTO n VALUES (1600000000000)");
         try (ResultSet result = statement.executeQuery("SELECT v FROM ts")) {
@@ -137,11 +139,36 @@ class JdbcContractTest {
           assertEquals(Instant.ofEpochSecond(1_600_000_000L), result.getTimestamp(1).toInstant());
           assertTrue(result.next());
           assertEquals(Instant.ofEpochMilli(1_600_000_000_000L), result.getTimestamp(1).toInstant());
+          assertTrue(result.next());
+          // date-only reads as midnight (SQL Server date → datetime)
+          assertEquals(instant("2026-10-22 00:00:00", 0), result.getTimestamp(1).toInstant());
+          assertTrue(result.next());
+          assertEquals(instant("2020-01-02 03:04:05", 0), result.getTimestamp(1).toInstant());
         }
         try (ResultSet result = statement.executeQuery("SELECT v FROM n")) {
           assertTrue(result.next());
           assertEquals(Instant.ofEpochMilli(1_600_000_000_000L), result.getTimestamp(1).toInstant());
           assertFalse(result.wasNull());
+        }
+      }
+    }
+  }
+
+  @Test
+  void emptyTextReadsAsZeroThroughNumericGetters() throws Exception {
+    // SQL Server semantics: CONVERT(INT/FLOAT/DECIMAL, '') = 0 (Epicor data carries '' in
+    // numeric columns, e.g. Part.ReturnableContainer).
+    try (Connection connection = memory()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.executeUpdate("CREATE TABLE e (v TEXT)");
+        statement.executeUpdate("INSERT INTO e VALUES ('')");
+        try (ResultSet result = statement.executeQuery("SELECT v FROM e")) {
+          assertTrue(result.next());
+          assertEquals(0, result.getInt(1));
+          assertEquals(0L, result.getLong(1));
+          assertEquals(0d, result.getDouble(1));
+          assertEquals(0, java.math.BigDecimal.ZERO.compareTo(result.getBigDecimal(1)));
+          assertFalse(result.getBoolean(1));
         }
       }
     }

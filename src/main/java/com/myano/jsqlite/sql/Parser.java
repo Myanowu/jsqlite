@@ -325,6 +325,7 @@ public final class Parser {
             hasDefault = true;
             defaultValue = switch (literal) {
               case NumberLiteral number -> number.value();
+              case Ast.FloatLiteral number -> number.value();
               case StringLiteral string -> string.value();
               case NullLiteral ignored -> null;
             };
@@ -405,6 +406,13 @@ public final class Parser {
         columns = parseIdentList();
         expect(TokenType.RPAREN);
       }
+      if (peek().type() == TokenType.SELECT) {
+        if (orIgnore) {
+          throw syntax("INSERT OR IGNORE … SELECT is not supported");
+        }
+        Select select = (Select) parseSelect();
+        return new Insert(table, columns, List.of(), select, false, null);
+      }
       expect(TokenType.VALUES);
       expect(TokenType.LPAREN);
       List<Expr> values = new ArrayList<>();
@@ -432,7 +440,7 @@ public final class Parser {
         }
         upsert = new Upsert(conflict, assignments);
       }
-      return new Insert(table, columns, values, orIgnore, upsert);
+      return new Insert(table, columns, values, null, orIgnore, upsert);
     }
 
     private Statement parseQuery() {
@@ -853,11 +861,49 @@ public final class Parser {
     }
 
     private Expr parseExpr() {
-      Expr left = parsePrimary();
+      Expr left = parseAdditive();
       while (match(TokenType.CONCAT)) {
-        left = new Concat(left, parsePrimary());
+        left = new Concat(left, parseAdditive());
       }
       return left;
+    }
+
+    private Expr parseAdditive() {
+      Expr left = parseTerm();
+      while (true) {
+        if (match(TokenType.PLUS)) {
+          left = new Ast.Arith(left, Ast.ArithOp.ADD, parseTerm());
+        } else if (match(TokenType.MINUS)) {
+          left = new Ast.Arith(left, Ast.ArithOp.SUB, parseTerm());
+        } else {
+          return left;
+        }
+      }
+    }
+
+    private Expr parseTerm() {
+      Expr left = parseUnary();
+      while (true) {
+        if (match(TokenType.STAR)) {
+          left = new Ast.Arith(left, Ast.ArithOp.MUL, parseUnary());
+        } else if (match(TokenType.SLASH)) {
+          left = new Ast.Arith(left, Ast.ArithOp.DIV, parseUnary());
+        } else {
+          return left;
+        }
+      }
+    }
+
+    private Expr parseUnary() {
+      if (match(TokenType.MINUS)) {
+        // SQL Server: -expr == 0 - expr (NULL propagates).
+        return new Ast.Arith(
+            new LiteralExpr(new NumberLiteral(0L)), Ast.ArithOp.SUB, parseUnary());
+      }
+      if (match(TokenType.PLUS)) {
+        return parseUnary();
+      }
+      return parsePrimary();
     }
 
     private Expr parsePrimary() {
@@ -871,6 +917,7 @@ public final class Parser {
         return new Parameter(parameters++);
       }
       if (peek().type() == TokenType.NUMBER
+          || peek().type() == TokenType.FLOAT
           || peek().type() == TokenType.STRING
           || peek().type() == TokenType.NULL) {
         return new LiteralExpr(parseLiteral());
@@ -931,11 +978,44 @@ public final class Parser {
         expect(TokenType.RPAREN);
         return new SumExpr(arg);
       }
+      if (peek().type() == TokenType.MAX && nextIs(TokenType.LPAREN)) {
+        advance();
+        expect(TokenType.LPAREN);
+        Expr arg = parseExpr();
+        expect(TokenType.RPAREN);
+        return new Ast.MaxExpr(arg);
+      }
       if (match(TokenType.ABS)) {
         expect(TokenType.LPAREN);
         Expr value = parseExpr();
         expect(TokenType.RPAREN);
         return new Ast.AbsExpr(value);
+      }
+      if (peek().type() == TokenType.LEFT && nextIs(TokenType.LPAREN)) {
+        advance();
+        expect(TokenType.LPAREN);
+        Expr value = parseExpr();
+        expect(TokenType.COMMA);
+        Expr length = parseExpr();
+        expect(TokenType.RPAREN);
+        return new Ast.LeftExpr(value, length);
+      }
+      if (match(TokenType.RTRIM)) {
+        expect(TokenType.LPAREN);
+        Expr value = parseExpr();
+        expect(TokenType.RPAREN);
+        return new Ast.RtrimExpr(value);
+      }
+      if (match(TokenType.LTRIM)) {
+        expect(TokenType.LPAREN);
+        Expr value = parseExpr();
+        expect(TokenType.RPAREN);
+        return new Ast.LtrimExpr(value);
+      }
+      if (match(TokenType.GETDATE)) {
+        expect(TokenType.LPAREN);
+        expect(TokenType.RPAREN);
+        return new Now();
       }
       if (peek().type() == TokenType.DATETIME && nextIs(TokenType.LPAREN)) {
         advance();
@@ -1017,6 +1097,9 @@ public final class Parser {
       }
       if (match(TokenType.NUMBER)) {
         return new NumberLiteral(token.number());
+      }
+      if (match(TokenType.FLOAT)) {
+        return new Ast.FloatLiteral(token.real());
       }
       if (match(TokenType.STRING)) {
         return new StringLiteral(token.text());

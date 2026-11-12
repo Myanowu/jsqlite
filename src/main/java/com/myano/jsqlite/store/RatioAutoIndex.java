@@ -78,9 +78,11 @@ public final class RatioAutoIndex {
         return;
       }
       Path metaDir = table.ratioMetaDir();
-      List<String> cached = metaDir == null ? null : readMeta(metaFile(metaDir, table.name()));
+      Map<String, Integer> cached =
+          metaDir == null ? null : readMetaCounts(metaFile(metaDir, table.name()));
       if (cached != null) {
-        // Remember winners only — populate posting on first SeekIdx via ensureIndex (one column).
+        // Remember winners (+ distinct counts for seek ranking) — populate posting on first
+        // SeekIdx via ensureIndex (one column).
         table.setRatioWinners(cached);
         table.markRatioAnalyzed();
         return;
@@ -218,7 +220,7 @@ public final class RatioAutoIndex {
       }
     }
 
-    table.setRatioWinners(winnerCounts.keySet());
+    table.setRatioWinners(winnerCounts);
     Path metaDir = table.ratioMetaDir();
     if (metaDir != null) {
       writeMeta(metaFile(metaDir, table.name()), winnerCounts, n, minRatio);
@@ -280,11 +282,6 @@ public final class RatioAutoIndex {
       out.put(entry.getKey(), entry.getValue().size());
     }
     return out;
-  }
-
-  private static List<String> readMeta(Path file) {
-    Map<String, Integer> counts = readMetaCounts(file);
-    return counts == null ? null : List.copyOf(counts.keySet());
   }
 
   /** {@code null} if missing; values may be absent for legacy name-only lines. */

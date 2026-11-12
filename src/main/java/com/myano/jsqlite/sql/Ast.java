@@ -49,12 +49,25 @@ public final class Ast {
     }
   }
 
+  /**
+   * {@code INSERT INTO t[(cols)] VALUES (...)} or {@code INSERT INTO t[(cols)] SELECT …}. Exactly one
+   * of {@code values}/{@code select} carries the rows; the other is empty/null.
+   */
   public record Insert(
-      String table, List<String> columns, List<Expr> values, boolean orIgnore, Upsert upsert)
+      String table,
+      List<String> columns,
+      List<Expr> values,
+      Select select,
+      boolean orIgnore,
+      Upsert upsert)
       implements Statement {
     public Insert {
       columns = columns == null ? null : List.copyOf(columns);
-      values = List.copyOf(values);
+      values = values == null ? List.of() : List.copyOf(values);
+    }
+
+    public boolean isSelect() {
+      return select != null;
     }
   }
 
@@ -171,10 +184,33 @@ public final class Ast {
 
   public sealed interface Expr
       permits LiteralExpr, ColumnRef, Concat, IfNullExpr, Now, Parameter, CaseExpr, ScalarSubquery,
-          SumExpr, CastExpr, AbsExpr {}
+          SumExpr, MaxExpr, CastExpr, AbsExpr, Arith, LeftExpr, RtrimExpr, LtrimExpr {}
+
+  /**
+   * Binary arithmetic {@code left op right} (SQL Server semantics: NULL propagates; {@code +} on
+   * two strings concatenates; integer {@code /} integer truncates). Unary minus is desugared to
+   * {@code 0 - value}.
+   */
+  public record Arith(Expr left, ArithOp op, Expr right) implements Expr {}
+
+  public enum ArithOp {
+    ADD,
+    SUB,
+    MUL,
+    DIV
+  }
 
   /** {@code ABS(value)}. Null stays null. */
   public record AbsExpr(Expr value) implements Expr {}
+
+  /** SQL Server {@code LEFT(value, length)}. Null in either arg → null; length ≤ 0 → empty string. */
+  public record LeftExpr(Expr value, Expr length) implements Expr {}
+
+  /** SQL Server {@code RTRIM(value)}. Null stays null; trims trailing Unicode whitespace. */
+  public record RtrimExpr(Expr value) implements Expr {}
+
+  /** SQL Server {@code LTRIM(value)}. Null stays null; trims leading Unicode whitespace. */
+  public record LtrimExpr(Expr value) implements Expr {}
 
   /** {@code CAST(value AS type[(length[, scale])])}. Length and scale are {@code -1} when omitted. */
   public record CastExpr(Expr value, String type, int length, int scale) implements Expr {}
@@ -187,6 +223,9 @@ public final class Ast {
 
   /** {@code SUM(expr)} — aggregate; may appear inside COALESCE/IFNULL. */
   public record SumExpr(Expr expr) implements Expr {}
+
+  /** {@code MAX(expr)} — aggregate; may appear inside COALESCE/ISNULL (e.g. next JournalNum). */
+  public record MaxExpr(Expr expr) implements Expr {}
 
   public record IfNullExpr(Expr value, Expr fallback) implements Expr {}
 
@@ -244,9 +283,12 @@ public final class Ast {
     NE
   }
 
-  public sealed interface Literal permits NumberLiteral, StringLiteral, NullLiteral {}
+  public sealed interface Literal permits NumberLiteral, FloatLiteral, StringLiteral, NullLiteral {}
 
   public record NumberLiteral(long value) implements Literal {}
+
+  /** Decimal literal such as {@code 0.005}. */
+  public record FloatLiteral(double value) implements Literal {}
 
   public record StringLiteral(String value) implements Literal {}
 

@@ -266,6 +266,8 @@ class DialectTest {
       assertNull(db.query("SELECT SUM(id) FROM empty").get(0).values().get(0));
       assertEquals(0L, db.query("SELECT COALESCE(SUM(id),0) FROM empty").get(0).values().get(0));
       assertEquals(3L, db.query("SELECT COALESCE(SUM(id),0) FROM t").get(0).values().get(0));
+      assertEquals(1L, db.query("SELECT ISNULL(MAX(id), 0) + 1 FROM empty").get(0).values().get(0));
+      assertEquals(3L, db.query("SELECT ISNULL(MAX(id), 0) + 1 FROM t").get(0).values().get(0));
     }
   }
 

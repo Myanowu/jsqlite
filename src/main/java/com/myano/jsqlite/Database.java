@@ -33,6 +33,7 @@ import com.myano.jsqlite.store.IndexDef;
 import com.myano.jsqlite.store.RatioAutoIndex;
 import com.myano.jsqlite.store.Table;
 import com.myano.jsqlite.store.TableInfo;
+import com.myano.jsqlite.vm.InsertMode;
 import com.myano.jsqlite.vm.Program;
 import com.myano.jsqlite.vm.VirtualMachine;
 
@@ -178,7 +179,12 @@ public final class Database implements AutoCloseable {
     try {
       Statement statement = parser.parse(sql);
       Program program = null;
-      if (statement instanceof Insert || statement instanceof Update || statement instanceof Delete) {
+      if (statement instanceof Insert insert && insert.select() != null) {
+        // INSERT … SELECT runs select + per-row place in executeInsertSelect.
+        program = null;
+      } else if (statement instanceof Insert
+          || statement instanceof Update
+          || statement instanceof Delete) {
         program = compiler.compile(statement, engine.catalog, sql);
       }
       return new Prepared(sql, statement, program, Parameters.count(statement));
@@ -238,7 +244,9 @@ public final class Database implements AutoCloseable {
       engine.catalog.resetChanges();
       engine.catalog.beginStatement();
       try {
-        if (preparedProgram != null) {
+        if (statement instanceof Insert insert && insert.select() != null) {
+          executeInsertSelect(insert, sql, values);
+        } else if (preparedProgram != null) {
           vm.execute(preparedProgram, engine.catalog, values);
         } else {
           apply(statement, values, sql);
@@ -518,14 +526,17 @@ public final class Database implements AutoCloseable {
         engine.pager.replace(image);
         engine.notePersistedImage();
       }
+      // Stream overlay sidecars to .tmp while fileRows mappings are still open.
+      java.util.List<java.nio.file.Path[]> staged = stageDirtySidecars();
       engine.releaseSidecars();
-      rewriteDirtySidecars();
+      commitStagedSidecars(staged);
       engine.reattachAfterPersist();
     } else {
-      // Close mappings before rewriting the main file on Windows.
+      java.util.List<java.nio.file.Path[]> staged = stageDirtySidecars();
+      // Close mappings before replacing sidecar paths / rewriting main on Windows.
       engine.releaseSidecars();
       engine.releaseDataPin();
-      rewriteDirtySidecars();
+      commitStagedSidecars(staged);
       // Rollback journal + page writes (honours failOnWrite injection).
       engine.pager.commit(image);
       engine.notePersistedImage();
@@ -533,13 +544,22 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  /** Sidecar rewrite must run after {@link Engine#releaseSidecars()} so the path is not mapped. */
-  private void rewriteDirtySidecars() {
+  /** Encode mutated sidecars to {@code *.tmp} while live mmap/fileRows can still be read. */
+  private java.util.List<java.nio.file.Path[]> stageDirtySidecars() {
+    java.util.List<java.nio.file.Path[]> staged = new java.util.ArrayList<>();
     for (TableInfo info : engine.catalog.tables()) {
       Table table = engine.catalog.find(info.name());
-      if (table != null && table.isSidecar() && table.isMutated()) {
-        TableSidecars.writeMutated(table);
+      if (table != null && table.needsSidecarPersist()) {
+        staged.add(TableSidecars.stageMutated(table));
       }
+    }
+    return staged;
+  }
+
+  /** Swap staged temps into place after {@link Engine#releaseSidecars()}. */
+  private static void commitStagedSidecars(java.util.List<java.nio.file.Path[]> staged) {
+    for (java.nio.file.Path[] pair : staged) {
+      TableSidecars.commitStaged(pair[0], pair[1]);
     }
   }
 
@@ -862,11 +882,99 @@ public final class Database implements AutoCloseable {
       case AlterTable alter -> engine.catalog.addColumn(alter.table(), alter.column(), sql);
       case com.myano.jsqlite.sql.Ast.DropTable drop -> engine.catalog.dropTable(drop.name(), drop.ifExists(), sql);
       case Pragma ignored -> throw new SqlException("PRAGMA is handled by the driver: " + SqlText.snippet(sql));
+      case Insert insert when insert.select() != null -> executeInsertSelect(insert, sql, values);
       default -> {
         Program program = compiler.compile(statement, engine.catalog, sql);
         vm.execute(program, engine.catalog, values);
       }
     }
+  }
+
+  /**
+   * {@code INSERT INTO t[(cols)] SELECT …}: run the SELECT (full compiler path, including NOT
+   * EXISTS), then place each result row into the target table. Matches SQL Server column mapping
+   * by ordinal when no column list is given, or by named columns when listed.
+   */
+  private void executeInsertSelect(Insert insert, String sql, Object[] values) {
+    if (insert.orIgnore()) {
+      throw new SqlException("INSERT OR IGNORE … SELECT is not supported: " + SqlText.snippet(sql));
+    }
+    if (insert.upsert() != null) {
+      throw new SqlException("ON CONFLICT with INSERT … SELECT is not supported: " + SqlText.snippet(sql));
+    }
+    Table table = engine.catalog.find(insert.table());
+    if (table == null) {
+      throw new SqlException("unknown table " + insert.table() + ": " + SqlText.snippet(sql));
+    }
+    Outcome selected = selectOutcome(insert.select(), sql, values);
+    List<Row> rows = selected.rows();
+    if (rows == null || rows.isEmpty()) {
+      return;
+    }
+    int width = table.columns().size();
+    int[] map = insertSelectColumnMap(insert, table, rows.get(0), sql);
+    InsertMode mode = InsertMode.APPEND;
+    int[] noConflict = new int[0];
+    for (Row row : rows) {
+      if (row.values().size() != map.length) {
+        throw new SqlException(
+            "INSERT … SELECT column count mismatch for " + table.name() + ": " + SqlText.snippet(sql));
+      }
+      Object[] aligned = new Object[width];
+      for (int i = 0; i < width; i++) {
+        Column column = table.columns().get(i);
+        if (column.defaultNow()) {
+          // overwritten below when provided; otherwise Table.checkValues applies defaults
+        }
+        aligned[i] = null;
+      }
+      for (int i = 0; i < map.length; i++) {
+        aligned[map[i]] = row.values().get(i);
+      }
+      Table.Place place = table.place(aligned, mode, noConflict);
+      if (place == Table.Place.INSERTED) {
+        engine.catalog.addChange();
+        Long id = table.identityKey(table.rowCount() - 1);
+        if (id != null) {
+          engine.catalog.noteGeneratedKey(id);
+        }
+        engine.catalog.checkInserted(table);
+      }
+    }
+  }
+
+  private static int[] insertSelectColumnMap(Insert insert, Table table, Row sample, String sql) {
+    List<String> named = insert.columns();
+    if (named == null) {
+      int n = sample.values().size();
+      if (n != table.columns().size()) {
+        throw new SqlException(
+            "INSERT … SELECT value count mismatch for " + table.name() + ": " + SqlText.snippet(sql));
+      }
+      int[] map = new int[n];
+      for (int i = 0; i < n; i++) {
+        map[i] = i;
+      }
+      return map;
+    }
+    if (named.size() != sample.values().size()) {
+      throw new SqlException(
+          "INSERT … SELECT column count mismatch for " + table.name() + ": " + SqlText.snippet(sql));
+    }
+    int[] map = new int[named.size()];
+    boolean[] seen = new boolean[table.columns().size()];
+    for (int i = 0; i < named.size(); i++) {
+      int index = table.columnIndex(named.get(i));
+      if (index < 0) {
+        throw new SqlException("unknown column " + named.get(i) + ": " + SqlText.snippet(sql));
+      }
+      if (seen[index]) {
+        throw new SqlException("duplicate column " + named.get(i) + ": " + SqlText.snippet(sql));
+      }
+      seen[index] = true;
+      map[i] = index;
+    }
+    return map;
   }
 
   private Outcome pragma(Pragma pragma, String sql) {

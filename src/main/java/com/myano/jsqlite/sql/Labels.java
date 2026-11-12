@@ -43,14 +43,26 @@ public final class Labels {
       case Ast.CaseExpr ignored -> "CASE";
       case Ast.ScalarSubquery ignored -> "(SELECT)";
       case Ast.SumExpr ignored -> "SUM";
+      case Ast.MaxExpr ignored -> "MAX";
       case Ast.CastExpr ignored -> "CAST";
       case Ast.AbsExpr ignored -> "ABS";
+      case Ast.LeftExpr ignored -> "LEFT";
+      case Ast.RtrimExpr ignored -> "RTRIM";
+      case Ast.LtrimExpr ignored -> "LTRIM";
+      case Ast.Arith arith ->
+          switch (arith.op()) {
+            case ADD -> "+";
+            case SUB -> "-";
+            case MUL -> "*";
+            case DIV -> "/";
+          };
     };
   }
 
   private static String literal(Literal literal) {
     return switch (literal) {
       case NumberLiteral number -> Long.toString(number.value());
+      case Ast.FloatLiteral number -> Double.toString(number.value());
       case StringLiteral string -> string.value();
       case NullLiteral ignored -> "NULL";
     };

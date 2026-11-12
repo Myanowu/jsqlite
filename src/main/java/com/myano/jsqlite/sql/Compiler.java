@@ -41,6 +41,7 @@ import com.myano.jsqlite.sql.Ast.SelectItem;
 import com.myano.jsqlite.sql.Ast.Star;
 import com.myano.jsqlite.sql.Ast.Statement;
 import com.myano.jsqlite.sql.Ast.StringLiteral;
+import com.myano.jsqlite.sql.Ast.MaxExpr;
 import com.myano.jsqlite.sql.Ast.SumExpr;
 import com.myano.jsqlite.sql.Ast.Update;
 import com.myano.jsqlite.store.Column;
@@ -66,6 +67,12 @@ import java.util.Set;
 
 public final class Compiler {
   private static final int CURSOR = 0;
+  /**
+   * A multi-equality seek only uses a single ratio-winner posting when that column has at least
+   * this many distinct values; below it, each key matches too many rows (rows/distinct) and the
+   * exact composite auto-index wins.
+   */
+  private static final int MIN_SEEK_WINNER_DISTINCT = 100;
 
   /** Set for the duration of {@link #compile}; used by nested IN-subquery emission. */
   private MemoryCatalog activeCatalog;
@@ -105,6 +112,9 @@ public final class Compiler {
   }
 
   private Program compileInsert(Insert insert, MemoryCatalog catalog, String sql) {
+    if (insert.select() != null) {
+      throw new SqlException("INSERT … SELECT is executed by Database, not compiled: " + SqlText.snippet(sql));
+    }
     Table table = requireTable(catalog, insert.table(), sql);
     Expr[] values = align(insert, table, sql);
     Assembler asm = new Assembler();
@@ -280,14 +290,16 @@ public final class Compiler {
     writeGroupInto(asm, select, env);
     writeOrderInto(asm, select, env, orderRegs);
     asm.emit(Opcode.ResultRow, start, width, 0);
+    int next = -1;
     if (!primary) {
-      asm.emit(Opcode.NextIdx, CURSOR, loop, 0);
+      next = asm.emit(Opcode.NextIdx, CURSOR, loop, 0);
     }
     emitEpilogue(asm);
     int halt = asm.emit(Opcode.Halt, 0, 0, 0);
     asm.patch(seek, halt);
     for (int jump : fails) {
-      asm.patch(jump, halt);
+      // Residual WHERE failure must advance the index loop, not end the query.
+      asm.patch(jump, primary ? halt : next);
     }
     return asm.build(outputNames(select, env.sources, env.sql));
   }
@@ -1540,6 +1552,7 @@ public final class Compiler {
       case IfNullExpr ifNull ->
           Math.max(exprMaxSource(ifNull.value(), env), exprMaxSource(ifNull.fallback(), env));
       case SumExpr sum -> exprMaxSource(sum.expr(), env);
+      case MaxExpr max -> exprMaxSource(max.expr(), env);
       case CaseExpr cse -> {
         int max = exprMaxSource(cse.operand(), env);
         max = Math.max(max, exprMaxSource(cse.elseExpr(), env));
@@ -1562,6 +1575,12 @@ public final class Compiler {
       }
       case CastExpr cast -> exprMaxSource(cast.value(), env);
       case AbsExpr abs -> exprMaxSource(abs.value(), env);
+      case Ast.LeftExpr left ->
+          Math.max(exprMaxSource(left.value(), env), exprMaxSource(left.length(), env));
+      case Ast.RtrimExpr rtrim -> exprMaxSource(rtrim.value(), env);
+      case Ast.LtrimExpr ltrim -> exprMaxSource(ltrim.value(), env);
+      case Ast.Arith arith ->
+          Math.max(exprMaxSource(arith.left(), env), exprMaxSource(arith.right(), env));
       default -> -1;
     };
   }
@@ -1711,6 +1730,51 @@ public final class Compiler {
     sources.add(new Source(cursor, table, sub.alias()));
     boolean[] nulled = env.nulled == null ? null : Arrays.copyOf(env.nulled, sources.size());
     Env inner = new Env(sources, nulled, scopeStart, env.excludedBase, env.excludedTable, env.sql);
+
+    // Exists table is appended as source scopeStart — seek equalities against that source,
+    // allowing outer columns as correlated key values.
+    Access access = seekAccess(table, sub.where(), inner, scopeStart);
+    if (access != null) {
+      if (!access.primary()) {
+        table.ensureIndex(access.columns());
+      }
+      int keyStart = asm.allocRange(access.keys().length);
+      for (int i = 0; i < access.keys().length; i++) {
+        emitExprInto(asm, keyStart + i, access.keys()[i], inner);
+      }
+      asm.emit(Opcode.OpenRead, cursor, asm.constant(table.name()), 0);
+      int seek;
+      int colsConst = -1;
+      if (access.primary()) {
+        seek = asm.emit(Opcode.SeekPk, cursor, -1, keyStart);
+      } else {
+        colsConst = asm.constant(boxColumns(access.columns()));
+        seek = asm.emit(Opcode.SeekIdx, cursor, -1, keyStart, colsConst);
+      }
+      int loop = asm.here();
+      List<Integer> fails = new ArrayList<>();
+      if (sub.where() != null) {
+        List<Integer> trues = new ArrayList<>();
+        emitBool(asm, sub.where(), inner, trues, fails);
+        int body = asm.here();
+        for (int jump : trues) {
+          asm.patch(jump, body);
+        }
+      }
+      onTrue.add(asm.emit(Opcode.Goto, 0, -1, 0));
+      int next = -1;
+      if (!access.primary()) {
+        next = asm.emit(Opcode.NextIdx, cursor, loop, 0);
+      }
+      int miss = asm.here();
+      asm.patch(seek, miss);
+      for (int jump : fails) {
+        asm.patch(jump, access.primary() ? miss : next);
+      }
+      onFalse.add(asm.emit(Opcode.Goto, 0, -1, 0));
+      return;
+    }
+
     asm.emit(Opcode.OpenRead, cursor, asm.constant(table.name()), 0);
     int rewind = asm.emit(Opcode.Rewind, cursor, -1, 0);
     int loop = asm.here();
@@ -1809,6 +1873,13 @@ public final class Compiler {
         }
         asm.emit(Opcode.IfNullValue, reg, reg, dest);
       }
+      case MaxExpr max -> {
+        Integer reg = asm.maxAcc.get(max);
+        if (reg == null) {
+          throw new SqlException("MAX used outside aggregate context: " + SqlText.snippet(env.sql));
+        }
+        asm.emit(Opcode.IfNullValue, reg, reg, dest);
+      }
       case CaseExpr cse -> emitCase(asm, dest, cse, env);
       case ScalarSubquery sub -> emitScalarSubquery(asm, dest, sub, env);
       case CastExpr cast -> {
@@ -1820,7 +1891,34 @@ public final class Compiler {
         int value = emitExpr(asm, abs.value(), env);
         asm.emit(Opcode.Abs, dest, value, 0);
       }
+      case Ast.LeftExpr left -> {
+        int value = emitExpr(asm, left.value(), env);
+        int length = emitExpr(asm, left.length(), env);
+        asm.emit(Opcode.Left, value, length, dest);
+      }
+      case Ast.RtrimExpr rtrim -> {
+        int value = emitExpr(asm, rtrim.value(), env);
+        asm.emit(Opcode.Rtrim, dest, value, 0);
+      }
+      case Ast.LtrimExpr ltrim -> {
+        int value = emitExpr(asm, ltrim.value(), env);
+        asm.emit(Opcode.Ltrim, dest, value, 0);
+      }
+      case Ast.Arith arith -> {
+        int left = emitExpr(asm, arith.left(), env);
+        int right = emitExpr(asm, arith.right(), env);
+        asm.emit(arithOpcode(arith.op()), left, right, dest);
+      }
     }
+  }
+
+  private static Opcode arithOpcode(Ast.ArithOp op) {
+    return switch (op) {
+      case ADD -> Opcode.Add;
+      case SUB -> Opcode.Sub;
+      case MUL -> Opcode.Mul;
+      case DIV -> Opcode.Div;
+    };
   }
 
   private void emitCase(Assembler asm, int dest, CaseExpr cse, Env env) {
@@ -2341,6 +2439,9 @@ public final class Compiler {
     if (value instanceof Long number) {
       return new NumberLiteral(number);
     }
+    if (value instanceof Double number) {
+      return new Ast.FloatLiteral(number);
+    }
     if (value instanceof String text) {
       return new StringLiteral(text);
     }
@@ -2387,10 +2488,14 @@ public final class Compiler {
    * auto-index on every equality-bound column if at least two are bound (same as join probes).
    */
   private Access seekAccess(Table table, Bool where, Env env) {
+    return seekAccess(table, where, env, 0);
+  }
+
+  private Access seekAccess(Table table, Bool where, Env env, int sourceIndex) {
     if (where == null || !isAndChain(where)) {
       return null;
     }
-    Map<Integer, Expr> bound = equalityBindings(where, env, 0);
+    Map<Integer, Expr> bound = equalityBindings(where, env, sourceIndex);
     if (bound.isEmpty()) {
       return null;
     }
@@ -2407,9 +2512,35 @@ public final class Compiler {
     if (bestSecondary != null && bestSecondary.columns().length >= bound.size()) {
       return bestSecondary;
     }
-    // Multiple equalities: composite auto-index (e.g. Company+GroupID). Do NOT run full-table
-    // ratio analyze here — that scan is for single-column discovery and was dominating latency.
+    // Multiple equalities: prefer a HIGH-SELECTIVITY single-column ratio winner (its posting is
+    // shared across query shapes); the remaining equalities stay as residual filters. Low-distinct
+    // winners (BookID=2, FiscalYear=12 …) would turn every query into a near-full-table walk, so
+    // those fall through to the exact composite auto-index. Both posting kinds persist via
+    // PostingCache on sidecar tables, so neither is rebuilt across process restarts.
     if (bound.size() >= 2) {
+      if (!com.myano.jsqlite.store.RatioAutoIndex.needsAnalyze(table)) {
+        // ensure() is cheap here: table already analyzed, too small, or meta file present.
+        // needsAnalyze guards against triggering a full-table discovery scan at plan time.
+        com.myano.jsqlite.store.RatioAutoIndex.ensure(table);
+        int winner = -1;
+        int winnerDistinct = -1;
+        for (Integer column : bound.keySet()) {
+          if (!table.isRatioWinner(column)) {
+            continue;
+          }
+          int distinct = table.ratioWinnerDistinct(column);
+          if (distinct >= MIN_SEEK_WINNER_DISTINCT && distinct > winnerDistinct) {
+            winner = column;
+            winnerDistinct = distinct;
+          }
+        }
+        if (winner >= 0) {
+          return new Access(new int[] {winner}, new Expr[] {bound.get(winner)}, false);
+        }
+      }
+      // Composite auto-index (e.g. Company+BookID+BalanceType): exact posting hit. Do NOT run
+      // full-table ratio analyze here — that scan is for single-column discovery and was
+      // dominating latency.
       int[] columns = bound.keySet().stream().mapToInt(Integer::intValue).sorted().toArray();
       Expr[] keys = new Expr[columns.length];
       for (int i = 0; i < columns.length; i++) {
@@ -2525,14 +2656,16 @@ public final class Compiler {
       }
       ColumnRef column = null;
       Expr value = null;
+      // Seek keys may be literals/params OR outer-source columns (correlated EXISTS / join).
+      // Reject only expressions that still need the current source's own columns.
       if (compare.left() instanceof ColumnRef left
           && columnSource(left, env) == sourceIndex
-          && !references(compare.right())) {
+          && exprMaxSource(compare.right(), env) < sourceIndex) {
         column = left;
         value = compare.right();
       } else if (compare.right() instanceof ColumnRef right
           && columnSource(right, env) == sourceIndex
-          && !references(compare.left())) {
+          && exprMaxSource(compare.left(), env) < sourceIndex) {
         column = right;
         value = compare.left();
       }
@@ -2572,6 +2705,7 @@ public final class Compiler {
       case Concat concat -> references(concat.left()) || references(concat.right());
       case IfNullExpr ifNull -> references(ifNull.value()) || references(ifNull.fallback());
       case SumExpr ignored -> false; // argument is aggregated, not a bare column
+      case MaxExpr ignored -> false;
       case CaseExpr cse -> {
         if (references(cse.operand()) || references(cse.elseExpr())) {
           yield true;
@@ -2589,6 +2723,10 @@ public final class Compiler {
       case ScalarSubquery ignored -> true;
       case CastExpr cast -> references(cast.value());
       case AbsExpr abs -> references(abs.value());
+      case Ast.LeftExpr left -> references(left.value()) || references(left.length());
+      case Ast.RtrimExpr rtrim -> references(rtrim.value());
+      case Ast.LtrimExpr ltrim -> references(ltrim.value());
+      case Ast.Arith arith -> references(arith.left()) || references(arith.right());
       default -> false;
     };
   }
@@ -2617,7 +2755,7 @@ public final class Compiler {
       if (item instanceof CountStar || item instanceof CountItem || item instanceof MaxItem) {
         return true;
       }
-      if (item instanceof ExpressionItem expression && containsSum(expression.expr())) {
+      if (item instanceof ExpressionItem expression && containsAggregateExpr(expression.expr())) {
         return true;
       }
     }
@@ -2625,21 +2763,34 @@ public final class Compiler {
   }
 
   private boolean containsSum(Expr expr) {
+    return containsAggregateExpr(expr);
+  }
+
+  private boolean containsAggregateExpr(Expr expr) {
     if (expr == null) {
       return false;
     }
     return switch (expr) {
       case SumExpr ignored -> true;
-      case IfNullExpr ifNull -> containsSum(ifNull.value()) || containsSum(ifNull.fallback());
-      case Concat concat -> containsSum(concat.left()) || containsSum(concat.right());
-      case CastExpr cast -> containsSum(cast.value());
-      case AbsExpr abs -> containsSum(abs.value());
+      case MaxExpr ignored -> true;
+      case IfNullExpr ifNull ->
+          containsAggregateExpr(ifNull.value()) || containsAggregateExpr(ifNull.fallback());
+      case Concat concat ->
+          containsAggregateExpr(concat.left()) || containsAggregateExpr(concat.right());
+      case CastExpr cast -> containsAggregateExpr(cast.value());
+      case AbsExpr abs -> containsAggregateExpr(abs.value());
+      case Ast.LeftExpr left ->
+          containsAggregateExpr(left.value()) || containsAggregateExpr(left.length());
+      case Ast.RtrimExpr rtrim -> containsAggregateExpr(rtrim.value());
+      case Ast.LtrimExpr ltrim -> containsAggregateExpr(ltrim.value());
+      case Ast.Arith arith ->
+          containsAggregateExpr(arith.left()) || containsAggregateExpr(arith.right());
       case CaseExpr cse -> {
-        if (containsSum(cse.operand()) || containsSum(cse.elseExpr())) {
+        if (containsAggregateExpr(cse.operand()) || containsAggregateExpr(cse.elseExpr())) {
           yield true;
         }
         for (CaseArm arm : cse.arms()) {
-          if (containsSum(arm.whenValue()) || containsSum(arm.thenExpr())) {
+          if (containsAggregateExpr(arm.whenValue()) || containsAggregateExpr(arm.thenExpr())) {
             yield true;
           }
         }
@@ -2655,6 +2806,7 @@ public final class Compiler {
     }
     switch (expr) {
       case SumExpr sum -> out.add(sum);
+      case MaxExpr max -> collectSums(max.expr(), out);
       case IfNullExpr ifNull -> {
         collectSums(ifNull.value(), out);
         collectSums(ifNull.fallback(), out);
@@ -2665,6 +2817,16 @@ public final class Compiler {
       }
       case CastExpr cast -> collectSums(cast.value(), out);
       case AbsExpr abs -> collectSums(abs.value(), out);
+      case Ast.LeftExpr left -> {
+        collectSums(left.value(), out);
+        collectSums(left.length(), out);
+      }
+      case Ast.RtrimExpr rtrim -> collectSums(rtrim.value(), out);
+      case Ast.LtrimExpr ltrim -> collectSums(ltrim.value(), out);
+      case Ast.Arith arith -> {
+        collectSums(arith.left(), out);
+        collectSums(arith.right(), out);
+      }
       case CaseExpr cse -> {
         collectSums(cse.operand(), out);
         collectSums(cse.elseExpr(), out);
@@ -2688,36 +2850,134 @@ public final class Compiler {
 
   private void bindSumAccumulators(Assembler asm, List<SelectItem> items, Bool having) {
     List<SumExpr> sums = new ArrayList<>();
+    List<MaxExpr> maxes = new ArrayList<>();
     for (SelectItem item : items) {
       if (item instanceof ExpressionItem expression) {
         collectSums(expression.expr(), sums);
+        collectMaxes(expression.expr(), maxes);
       }
     }
     collectSums(having, sums);
-    if (sums.isEmpty()) {
+    collectMaxes(having, maxes);
+    if (!sums.isEmpty()) {
+      Map<SumExpr, Integer> sumAcc = new IdentityHashMap<>();
+      for (SumExpr sum : sums) {
+        if (sumAcc.containsKey(sum)) {
+          continue;
+        }
+        Integer shared = null;
+        for (Map.Entry<SumExpr, Integer> existing : sumAcc.entrySet()) {
+          if (sameExpr(existing.getKey().expr(), sum.expr())) {
+            shared = existing.getValue();
+            break;
+          }
+        }
+        if (shared != null) {
+          sumAcc.put(sum, shared);
+          continue;
+        }
+        int reg = asm.alloc();
+        asm.emit(Opcode.Null, reg, 0, 0);
+        sumAcc.put(sum, reg);
+      }
+      asm.sumAcc = sumAcc;
+    }
+    if (!maxes.isEmpty()) {
+      Map<MaxExpr, Integer> maxAcc = new IdentityHashMap<>();
+      for (MaxExpr max : maxes) {
+        if (maxAcc.containsKey(max)) {
+          continue;
+        }
+        Integer shared = null;
+        for (Map.Entry<MaxExpr, Integer> existing : maxAcc.entrySet()) {
+          if (sameExpr(existing.getKey().expr(), max.expr())) {
+            shared = existing.getValue();
+            break;
+          }
+        }
+        if (shared != null) {
+          maxAcc.put(max, shared);
+          continue;
+        }
+        int reg = asm.alloc();
+        asm.emit(Opcode.Null, reg, 0, 0);
+        maxAcc.put(max, reg);
+      }
+      asm.maxAcc = maxAcc;
+    }
+  }
+
+  private void collectMaxes(Expr expr, List<MaxExpr> out) {
+    if (expr == null) {
       return;
     }
-    Map<SumExpr, Integer> sumAcc = new IdentityHashMap<>();
-    for (SumExpr sum : sums) {
-      if (sumAcc.containsKey(sum)) {
-        continue;
+    switch (expr) {
+      case MaxExpr max -> out.add(max);
+      case SumExpr sum -> collectMaxes(sum.expr(), out);
+      case IfNullExpr ifNull -> {
+        collectMaxes(ifNull.value(), out);
+        collectMaxes(ifNull.fallback(), out);
       }
-      Integer shared = null;
-      for (Map.Entry<SumExpr, Integer> existing : sumAcc.entrySet()) {
-        if (sameExpr(existing.getKey().expr(), sum.expr())) {
-          shared = existing.getValue();
-          break;
+      case Concat concat -> {
+        collectMaxes(concat.left(), out);
+        collectMaxes(concat.right(), out);
+      }
+      case CastExpr cast -> collectMaxes(cast.value(), out);
+      case AbsExpr abs -> collectMaxes(abs.value(), out);
+      case Ast.LeftExpr left -> {
+        collectMaxes(left.value(), out);
+        collectMaxes(left.length(), out);
+      }
+      case Ast.RtrimExpr rtrim -> collectMaxes(rtrim.value(), out);
+      case Ast.LtrimExpr ltrim -> collectMaxes(ltrim.value(), out);
+      case Ast.Arith arith -> {
+        collectMaxes(arith.left(), out);
+        collectMaxes(arith.right(), out);
+      }
+      case CaseExpr cse -> {
+        collectMaxes(cse.operand(), out);
+        collectMaxes(cse.elseExpr(), out);
+        for (CaseArm arm : cse.arms()) {
+          collectMaxes(arm.whenValue(), out);
+          collectMaxes(arm.thenExpr(), out);
         }
       }
-      if (shared != null) {
-        sumAcc.put(sum, shared);
-        continue;
+      default -> {
       }
-      int reg = asm.alloc();
-      asm.emit(Opcode.Null, reg, 0, 0);
-      sumAcc.put(sum, reg);
     }
-    asm.sumAcc = sumAcc;
+  }
+
+  private void collectMaxes(Bool condition, List<MaxExpr> out) {
+    if (condition == null) {
+      return;
+    }
+    switch (condition) {
+      case And and -> {
+        collectMaxes(and.left(), out);
+        collectMaxes(and.right(), out);
+      }
+      case Or or -> {
+        collectMaxes(or.left(), out);
+        collectMaxes(or.right(), out);
+      }
+      case Not not -> collectMaxes(not.condition(), out);
+      case Pred pred -> {
+        switch (pred.predicate()) {
+          case Compare compare -> {
+            collectMaxes(compare.left(), out);
+            collectMaxes(compare.right(), out);
+          }
+          case IsNull isNull -> collectMaxes(isNull.expr(), out);
+          case Like like -> {
+            collectMaxes(like.left(), out);
+            collectMaxes(like.right(), out);
+          }
+          case InSubquery in -> collectMaxes(in.left(), out);
+          case Exists ignored -> {
+          }
+        }
+      }
+    }
   }
 
   private void emitSumAccumulators(Assembler asm, Env env) {
@@ -2729,6 +2989,14 @@ public final class Compiler {
       int value = emitExpr(asm, entry.getKey().expr(), env);
       asm.emit(Opcode.AggSum, entry.getValue(), value, 0);
     }
+    seen.clear();
+    for (Map.Entry<MaxExpr, Integer> entry : asm.maxAcc.entrySet()) {
+      if (!seen.add(entry.getValue())) {
+        continue;
+      }
+      int value = emitExpr(asm, entry.getKey().expr(), env);
+      asm.emit(Opcode.AggMax, entry.getValue(), value, 0);
+    }
   }
 
   private void emitGroupTemplate(Assembler asm, int[] acc) {
@@ -2739,6 +3007,9 @@ public final class Compiler {
       }
     }
     for (int reg : new HashSet<>(asm.sumAcc.values())) {
+      registers.add(reg);
+    }
+    for (int reg : new HashSet<>(asm.maxAcc.values())) {
       registers.add(reg);
     }
     asm.emit(Opcode.GroupTemplate, 0, asm.constant(List.copyOf(registers)), 0);
@@ -2852,6 +3123,12 @@ public final class Compiler {
     if (left instanceof IfNullExpr a && right instanceof IfNullExpr b) {
       return sameExpr(a.value(), b.value()) && sameExpr(a.fallback(), b.fallback());
     }
+    if (left instanceof SumExpr a && right instanceof SumExpr b) {
+      return sameExpr(a.expr(), b.expr());
+    }
+    if (left instanceof MaxExpr a && right instanceof MaxExpr b) {
+      return sameExpr(a.expr(), b.expr());
+    }
     if (left instanceof LiteralExpr a && right instanceof LiteralExpr b) {
       return a.literal().equals(b.literal());
     }
@@ -2918,13 +3195,14 @@ public final class Compiler {
     };
   }
 
-  /** AND of simple predicates (no IN-subquery) — eligible for the emitScan fast path. */
+  /** AND of simple predicates (no IN/EXISTS subquery) — eligible for the emitScan fast path. */
   private boolean isSimpleAndChain(Bool condition) {
     return switch (condition) {
       case And and -> isSimpleAndChain(and.left()) && isSimpleAndChain(and.right());
       case Or ignored -> false;
       case Not ignored -> false;
-      case Pred pred -> !(pred.predicate() instanceof InSubquery);
+      case Pred pred ->
+          !(pred.predicate() instanceof InSubquery || pred.predicate() instanceof Exists);
     };
   }
 
@@ -3007,7 +3285,7 @@ public final class Compiler {
       return;
     }
     if ((column.type() == ColumnType.INTEGER || column.type() == ColumnType.REAL)
-        && !(literal instanceof NumberLiteral)) {
+        && !(literal instanceof NumberLiteral || literal instanceof Ast.FloatLiteral)) {
       throw new SqlException("type mismatch for " + column.name() + ": " + SqlText.snippet(sql));
     }
     if (column.type() == ColumnType.TEXT && !(literal instanceof StringLiteral)) {
@@ -3077,6 +3355,7 @@ public final class Compiler {
     private final List<OrderKey> orderKeys = new ArrayList<>();
     private final List<Integer> groupRegisters = new ArrayList<>();
     private Map<SumExpr, Integer> sumAcc = Map.of();
+    private Map<MaxExpr, Integer> maxAcc = Map.of();
     private int registers;
     private int limitRegister = -1;
     private int offsetRegister = -1;
@@ -3134,6 +3413,7 @@ public final class Compiler {
     void emitLiteralInto(int register, Literal literal) {
       switch (literal) {
         case NumberLiteral number -> emitNumber(register, number.value());
+        case Ast.FloatLiteral number -> emit(Opcode.Real, register, constant(number.value()), 0);
         case StringLiteral string -> emit(Opcode.String, register, constant(string.value()), 0);
         case NullLiteral ignored -> emit(Opcode.Null, register, 0, 0);
       }

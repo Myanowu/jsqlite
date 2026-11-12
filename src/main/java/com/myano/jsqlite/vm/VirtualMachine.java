@@ -102,6 +102,15 @@ public final class VirtualMachine {
           registers[instruction.p3()] = concat(registers[instruction.p1()], registers[instruction.p2()]);
           pc++;
         }
+        case Add, Sub, Mul, Div -> {
+          registers[instruction.p3()] =
+              arith(instruction.op(), registers[instruction.p1()], registers[instruction.p2()]);
+          pc++;
+        }
+        case Real -> {
+          registers[instruction.p1()] = doubleConstant(program, instruction.p2());
+          pc++;
+        }
         case IfNullValue -> {
           Object value = registers[instruction.p1()];
           registers[instruction.p3()] = value == null ? registers[instruction.p2()] : value;
@@ -117,6 +126,19 @@ public final class VirtualMachine {
         }
         case Abs -> {
           registers[instruction.p1()] = absValue(registers[instruction.p2()]);
+          pc++;
+        }
+        case Left -> {
+          registers[instruction.p3()] =
+              leftValue(registers[instruction.p1()], registers[instruction.p2()]);
+          pc++;
+        }
+        case Rtrim -> {
+          registers[instruction.p1()] = rtrimValue(registers[instruction.p2()]);
+          pc++;
+        }
+        case Ltrim -> {
+          registers[instruction.p1()] = ltrimValue(registers[instruction.p2()]);
           pc++;
         }
         case GroupTemplate -> {
@@ -537,6 +559,74 @@ public final class VirtualMachine {
     return text(left) + text(right);
   }
 
+  /** SQL Server arithmetic: NULL propagates; string {@code +} string concatenates; int/int truncates. */
+  private Object arith(Opcode op, Object left, Object right) {
+    if (left == null || right == null) {
+      return null;
+    }
+    if (op == Opcode.Add && left instanceof String a && right instanceof String b) {
+      return a + b;
+    }
+    Object l = arithOperand(left);
+    Object r = arithOperand(right);
+    if (l instanceof Long a && r instanceof Long b) {
+      return switch (op) {
+        case Add -> a + b;
+        case Sub -> a - b;
+        case Mul -> a * b;
+        case Div -> {
+          if (b == 0L) {
+            throw new SqlException("division by zero");
+          }
+          yield a / b;
+        }
+        default -> throw new IllegalStateException("not an arithmetic opcode: " + op);
+      };
+    }
+    double a = ((Number) l).doubleValue();
+    double b = ((Number) r).doubleValue();
+    return switch (op) {
+      case Add -> a + b;
+      case Sub -> a - b;
+      case Mul -> a * b;
+      case Div -> {
+        if (b == 0d) {
+          throw new SqlException("division by zero");
+        }
+        yield a / b;
+      }
+      default -> throw new IllegalStateException("not an arithmetic opcode: " + op);
+    };
+  }
+
+  /** Coerce one arithmetic operand to Long or Double (SQL Server: blank text converts to 0). */
+  private static Object arithOperand(Object value) {
+    if (value instanceof Long || value instanceof Double) {
+      return value;
+    }
+    if (value instanceof Boolean bit) {
+      return bit ? 1L : 0L;
+    }
+    if (value instanceof Number number) {
+      return number.doubleValue();
+    }
+    if (value instanceof String text) {
+      String trimmed = text.trim();
+      if (trimmed.isEmpty()) {
+        return 0L;
+      }
+      try {
+        if (trimmed.indexOf('.') < 0 && trimmed.indexOf('e') < 0 && trimmed.indexOf('E') < 0) {
+          return Long.parseLong(trimmed);
+        }
+        return Double.parseDouble(trimmed);
+      } catch (NumberFormatException ex) {
+        throw new SqlException("cannot convert '" + text + "' to a number");
+      }
+    }
+    throw new SqlException("cannot use " + value + " in arithmetic");
+  }
+
   private static Object absValue(Object value) {
     if (value == null) {
       return null;
@@ -561,6 +651,58 @@ public final class VirtualMachine {
       return Math.abs(number);
     }
     throw new SqlException("cannot take ABS of " + value);
+  }
+
+  /** SQL Server {@code LEFT}: null propagates; non-positive length yields empty string. */
+  private static Object leftValue(Object value, Object lengthObj) {
+    if (value == null || lengthObj == null) {
+      return null;
+    }
+    String text = value instanceof String s ? s : String.valueOf(value);
+    long length;
+    if (lengthObj instanceof Number number) {
+      length = number.longValue();
+    } else if (lengthObj instanceof String s) {
+      length = (long) Double.parseDouble(s.trim());
+    } else if (lengthObj instanceof Boolean bit) {
+      length = bit ? 1L : 0L;
+    } else {
+      throw new SqlException("cannot use " + lengthObj + " as LEFT length");
+    }
+    if (length <= 0) {
+      return "";
+    }
+    if (length >= text.length()) {
+      return text;
+    }
+    return text.substring(0, (int) Math.min(length, Integer.MAX_VALUE));
+  }
+
+  /** SQL Server {@code RTRIM}: null stays null; strips trailing whitespace. */
+  private static Object rtrimValue(Object value) {
+    if (value == null) {
+      return null;
+    }
+    String text = value instanceof String s ? s : String.valueOf(value);
+    int end = text.length();
+    while (end > 0 && Character.isWhitespace(text.charAt(end - 1))) {
+      end--;
+    }
+    return end == text.length() ? text : text.substring(0, end);
+  }
+
+  /** SQL Server {@code LTRIM}: null stays null; strips leading whitespace. */
+  private static Object ltrimValue(Object value) {
+    if (value == null) {
+      return null;
+    }
+    String text = value instanceof String s ? s : String.valueOf(value);
+    int start = 0;
+    int len = text.length();
+    while (start < len && Character.isWhitespace(text.charAt(start))) {
+      start++;
+    }
+    return start == 0 ? text : text.substring(start);
   }
 
   private static int[] registerList(Program program, int constant) {
@@ -827,6 +969,14 @@ public final class VirtualMachine {
       return value;
     }
     throw new IllegalStateException("String constant is not text");
+  }
+
+  private double doubleConstant(Program program, int index) {
+    Object constant = program.constant(index);
+    if (constant instanceof Double value) {
+      return value;
+    }
+    throw new IllegalStateException("Real constant is not a double");
   }
 
   private Cursor requireCursor(Cursor[] cursors, int slot) {

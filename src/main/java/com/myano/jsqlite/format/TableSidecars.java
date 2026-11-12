@@ -179,6 +179,7 @@ public final class TableSidecars {
         }
         table.attachFile(image, pageSize, reserved, entry.rootPage());
         table.bindSidecar(file);
+        SidecarOverlay.applyIfPresent(table);
         images.add(image);
       } catch (RuntimeException ex) {
         image.close();
@@ -191,18 +192,65 @@ public final class TableSidecars {
     return images;
   }
 
-  /** Rewrite a mutated sidecar table to its sibling file. */
-  public static void writeMutated(Table table) {
+  /**
+   * Stream a mutated sidecar into {@code dest.tmp} while the live mapping may still be open
+   * (append-overlay reads {@code fileRows}). Caller must {@link #commitStaged(Path, Path)} after
+   * releasing the mapping so Windows can replace the live file.
+   *
+   * @return {@code [tmp, dest]} paths for {@link #commitStaged}
+   */
+  public static Path[] stageMutated(Table table) {
     Path dest = table.sidecarPath();
     if (dest == null) {
       throw new SqlException("table " + table.name() + " is not a sidecar");
+    }
+    // Append/dirty-over-file: persist a tiny .ovl companion instead of rewriting millions of rows.
+    if (table.prefersOverlayPersist()) {
+      return SidecarOverlay.stage(table);
     }
     try {
       Files.createDirectories(dest.getParent());
     } catch (IOException ex) {
       throw new SqlException("unable to create " + dest.getParent() + ": " + ex.getMessage());
     }
-    writePages(dest, Btree.singleTableImage(table));
+    Path tmp = dest.resolveSibling(dest.getFileName().toString() + ".tmp");
+    // Spill btree pages straight to tmp — do not materialize the whole image in heap.
+    Btree.writeSingleTableFile(tmp, table);
+    // Full rewrite absorbs any prior overlay.
+    SidecarOverlay.deleteIfPresent(dest);
+    return new Path[] {tmp, dest};
+  }
+
+  /** Replace the live sidecar with a staged temp after mappings are closed. */
+  public static void commitStaged(Path tmp, Path dest) {
+    try {
+      Files.deleteIfExists(Path.of(dest + "-wal"));
+      Files.deleteIfExists(Path.of(dest + "-shm"));
+      Files.deleteIfExists(Path.of(dest + "-journal"));
+    } catch (IOException ignored) {
+    }
+    try {
+      Files.move(
+          tmp,
+          dest,
+          java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+          java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    } catch (java.nio.file.AtomicMoveNotSupportedException
+        | java.nio.file.AccessDeniedException ex) {
+      try {
+        Files.move(tmp, dest, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      } catch (IOException e) {
+        throw new SqlException("unable to replace " + dest + ": " + e.getMessage());
+      }
+    } catch (IOException ex) {
+      throw new SqlException("unable to replace " + dest + ": " + ex.getMessage());
+    }
+  }
+
+  /** @deprecated use {@link #stageMutated} + {@link #commitStaged} around mapping release */
+  public static void writeMutated(Table table) {
+    Path[] staged = stageMutated(table);
+    commitStaged(staged[0], staged[1]);
   }
 
   private static void addManifest(Path main, String tableName) {

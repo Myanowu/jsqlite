@@ -11,8 +11,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class JdbcValues {
+  // SQL Server-style datetime text: date-only, or date + time with optional fraction, ' ' or 'T'.
   private static final Pattern DATE_TIME = Pattern.compile(
-      "(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2})(?:\\.(\\d{1,7}))?");
+      "(\\d{4}-\\d{2}-\\d{2})(?:[ T](\\d{2}:\\d{2}:\\d{2})(?:\\.(\\d{1,7}))?)?");
 
   private JdbcValues() {}
 
@@ -52,8 +53,13 @@ final class JdbcValues {
       return number.longValue();
     }
     if (value instanceof String text) {
+      String trimmed = text.trim();
+      if (trimmed.isEmpty()) {
+        // SQL Server: CONVERT(INT, '') = 0
+        return 0L;
+      }
       try {
-        return Long.parseLong(text.trim());
+        return Long.parseLong(trimmed);
       } catch (NumberFormatException ex) {
         throw new SQLException("not an integer: " + text);
       }
@@ -72,8 +78,13 @@ final class JdbcValues {
       return number.doubleValue();
     }
     if (value instanceof String text) {
+      String trimmed = text.trim();
+      if (trimmed.isEmpty()) {
+        // SQL Server: CONVERT(FLOAT, '') = 0
+        return 0d;
+      }
       try {
-        return Double.parseDouble(text.trim());
+        return Double.parseDouble(trimmed);
       } catch (NumberFormatException ex) {
         throw new SQLException("not a real: " + text);
       }
@@ -105,8 +116,13 @@ final class JdbcValues {
       return java.math.BigDecimal.valueOf(number);
     }
     if (value instanceof String text) {
+      String trimmed = text.trim();
+      if (trimmed.isEmpty()) {
+        // SQL Server: CONVERT(DECIMAL, '') = 0
+        return java.math.BigDecimal.ZERO;
+      }
       try {
-        return new java.math.BigDecimal(text.trim());
+        return new java.math.BigDecimal(trimmed);
       } catch (NumberFormatException ex) {
         throw new SQLException("not a decimal: " + text);
       }
@@ -139,8 +155,19 @@ final class JdbcValues {
       throw new SQLException("cannot read timestamp: " + text);
     }
     try {
-      LocalDateTime time = LocalDateTime.parse(matcher.group(1), DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-      String fraction = matcher.group(2);
+      LocalDateTime time;
+      if (matcher.group(2) == null) {
+        // Date-only text (e.g. '2026-10-22') reads as midnight, matching SQL Server date→datetime.
+        time =
+            java.time.LocalDate.parse(matcher.group(1), DateTimeFormatter.ISO_LOCAL_DATE)
+                .atStartOfDay();
+      } else {
+        time =
+            LocalDateTime.parse(
+                matcher.group(1) + ' ' + matcher.group(2),
+                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+      }
+      String fraction = matcher.group(3);
       if (fraction != null) {
         int nanos = Integer.parseInt(fraction);
         for (int i = fraction.length(); i < 9; i++) {

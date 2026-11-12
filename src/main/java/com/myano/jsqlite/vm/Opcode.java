@@ -61,6 +61,13 @@ public enum Opcode {
   Like,
   /** r[p3] = r[p1] || r[p2]。任一侧是 null 则结果是 null。 */
   Concat,
+  /** registers[p3] = registers[p1] + registers[p2] (SQL Server semantics). */
+  Add,
+  Sub,
+  Mul,
+  Div,
+  /** Load a double constant (p2 = constant index) into register p1. */
+  Real,
   /** r[p3] = r[p1] 为 null 时取 r[p2]，否则取 r[p1]。 */
   IfNullValue,
   /** r[p1] = 当前 UTC 时间，格式 yyyy-MM-dd HH:mm:ss。 */
@@ -94,6 +101,12 @@ public enum Opcode {
   Cast,
   /** r[p1] = ABS(r[p2])。null 仍是 null。 */
   Abs,
+  /** r[p3] = LEFT(r[p1], r[p2]) — SQL Server string prefix. */
+  Left,
+  /** r[p1] = RTRIM(r[p2]) — SQL Server trailing whitespace trim. */
+  Rtrim,
+  /** r[p1] = LTRIM(r[p2]) — SQL Server leading whitespace trim. */
+  Ltrim,
   /** p2 = 常量池里的聚合寄存器下标。把这些寄存器的当前值记成每个分组的初始值。 */
   GroupTemplate,
   /** 按当前分组键装入该组的聚合寄存器；新分组用初始值。 */

@@ -25,6 +25,11 @@ public final class Table {
   private final List<IndexMap> indexMaps = new ArrayList<>();
   private final List<ForeignKeyConstraint> foreignKeys = new ArrayList<>();
   private final List<Object[]> rows = new ArrayList<>();
+  /**
+   * In-place updates over {@link #fileRows} without materializing the whole table. Keys are file
+   * ordinals {@code < fileBaseCount()}; append-only inserts stay in {@link #rows}.
+   */
+  private final Map<Integer, Object[]> dirtyRows = new HashMap<>();
   /** Compact primary-key tuple → row index. SeekPk must be O(1), not a table scan. */
   private final Map<Object, Integer> primaryIndex = new HashMap<>();
   /** Lowercase column name → ordinal. Avoid O(cols) + toLowerCase on every lookup. */
@@ -41,6 +46,11 @@ public final class Table {
   /** Original btree root in the source file; used to copy pages on persist without materializing. */
   private int sourceRootPage;
   private boolean mutated;
+  /**
+   * Append-overlay loaded from a durable {@code .ovl} with no writes since remount — skip restaging
+   * on unrelated commits.
+   */
+  private boolean overlayClean;
   private boolean loading;
   /** When set, row data lives in a sibling sidecar file; main persist writes an empty leaf. */
   private java.nio.file.Path sidecarPath;
@@ -49,6 +59,8 @@ public final class Table {
   private boolean ratioAnalyzed;
   /** Column names that passed ratio thresholds (may not be populated as IndexMap yet). */
   private final java.util.LinkedHashSet<String> ratioWinners = new java.util.LinkedHashSet<>();
+  /** Known distinct counts per winner (from meta / analyze); used to rank winners for seeks. */
+  private final java.util.HashMap<String, Integer> ratioWinnerDistincts = new java.util.HashMap<>();
 
   Table(String name, List<Column> columns, List<TableConstraint> constraints, String sql) {
     install(name, columns, constraints, sql);
@@ -77,8 +89,12 @@ public final class Table {
     this.fileRows =
         new FileBackedRows(file, pageSize, reserved, rootPage, columns, name, integerPkIndex);
     this.mutated = false;
+    this.overlayClean = false;
+    this.dirtyRows.clear();
+    this.rows.clear();
     this.ratioAnalyzed = false;
     this.ratioWinners.clear();
+    this.ratioWinnerDistincts.clear();
     resetLazyIndexes();
   }
 
@@ -102,13 +118,40 @@ public final class Table {
   public void resetRatioAnalyzed() {
     this.ratioAnalyzed = false;
     ratioWinners.clear();
+    ratioWinnerDistincts.clear();
+    PostingCache.invalidate(ratioMetaDir, name);
   }
 
   public void setRatioWinners(java.util.Collection<String> names) {
     ratioWinners.clear();
+    ratioWinnerDistincts.clear();
     if (names != null) {
       ratioWinners.addAll(names);
     }
+  }
+
+  /** Winners with known distinct counts (null counts allowed for legacy name-only meta). */
+  public void setRatioWinners(java.util.Map<String, Integer> counts) {
+    ratioWinners.clear();
+    ratioWinnerDistincts.clear();
+    if (counts == null) {
+      return;
+    }
+    for (java.util.Map.Entry<String, Integer> entry : counts.entrySet()) {
+      ratioWinners.add(entry.getKey());
+      if (entry.getValue() != null) {
+        ratioWinnerDistincts.put(entry.getKey(), entry.getValue());
+      }
+    }
+  }
+
+  /** Known distinct count for a winner column, or {@code -1} when unknown / not a winner. */
+  public int ratioWinnerDistinct(int column) {
+    if (column < 0 || column >= columns.size()) {
+      return -1;
+    }
+    Integer distinct = ratioWinnerDistincts.get(columns.get(column).name());
+    return distinct == null ? -1 : distinct;
   }
 
   public boolean isRatioWinner(int column) {
@@ -147,6 +190,9 @@ public final class Table {
     if (fileRows != null && !mutated) {
       return fileRows.peekRow(row);
     }
+    if (appendOverlay()) {
+      return overlayRow(row);
+    }
     ensureLoaded();
     return rows.get(row);
   }
@@ -183,6 +229,60 @@ public final class Table {
     return mutated;
   }
 
+  /**
+   * True when mutations sit over an intact file-backed base and can be persisted as a small
+   * {@code .ovl} companion instead of rewriting the whole sidecar.
+   */
+  public boolean prefersOverlayPersist() {
+    return appendOverlay() && sidecarPath != null;
+  }
+
+  /** Sidecar has durable-worthy mutations that have not been staged yet. */
+  public boolean needsSidecarPersist() {
+    return isSidecar() && mutated && !overlayClean;
+  }
+
+  /** Dirty replacements of file-backed rows (ordinal → values). */
+  public Map<Integer, Object[]> overlayDirtyRows() {
+    return Map.copyOf(dirtyRows);
+  }
+
+  /** Append-only rows beyond {@link #fileBaseCount()}. */
+  public List<Object[]> overlayAppendRows() {
+    List<Object[]> copy = new ArrayList<>(rows.size());
+    for (Object[] row : rows) {
+      copy.add(row.clone());
+    }
+    return copy;
+  }
+
+  /**
+   * Re-apply a persisted overlay after {@link #attachFile}. Leaves the table in append-overlay
+   * mode so subsequent commits can rewrite only the {@code .ovl} file.
+   */
+  public void loadPersistedOverlay(Map<Integer, Object[]> dirty, List<Object[]> appends) {
+    if (fileRows == null) {
+      throw new SqlException("loadPersistedOverlay requires file-backed base rows");
+    }
+    dirtyRows.clear();
+    rows.clear();
+    if (dirty != null) {
+      for (Map.Entry<Integer, Object[]> e : dirty.entrySet()) {
+        dirtyRows.put(e.getKey(), e.getValue().clone());
+      }
+    }
+    if (appends != null) {
+      for (Object[] row : appends) {
+        rows.add(row.clone());
+      }
+    }
+    markMutated(true);
+    overlayClean = true;
+    // Do NOT rebuildAllIndexes() here: that only walks in-memory append rows and then marks
+    // indexes populated, hiding the file-backed base (GroupID / Posted seeks return empty).
+    resetLazyIndexes();
+  }
+
   private void resetLazyIndexes() {
     primaryIndex.clear();
     primaryIndexBuilt = false;
@@ -203,12 +303,48 @@ public final class Table {
   }
 
   private void markMutated() {
+    markMutated(false);
+  }
+
+  /**
+   * @param keepFileRows when true, keep {@link #fileRows} and treat {@link #rows} as an append
+   *     overlay (insert-only). Avoids loading multi-million-row GL sidecars into the heap.
+   */
+  private void markMutated(boolean keepFileRows) {
     if (loading) {
       return;
     }
+    if (!mutated) {
+      // Row ordinals / payload change — drop persisted postings.
+      PostingCache.invalidate(ratioMetaDir, name);
+    }
     mutated = true;
+    overlayClean = false;
     sourceRootPage = 0;
-    fileRows = null;
+    if (!keepFileRows) {
+      fileRows = null;
+    }
+  }
+
+  private int fileBaseCount() {
+    return fileRows == null ? 0 : fileRows.rowCount();
+  }
+
+  /** True when inserts/updates sit over an intact file-backed base. */
+  private boolean appendOverlay() {
+    return fileRows != null && mutated;
+  }
+
+  private Object[] overlayRow(int row) {
+    Object[] dirty = dirtyRows.get(row);
+    if (dirty != null) {
+      return dirty;
+    }
+    int base = fileBaseCount();
+    if (row < base) {
+      return fileRows.peekRow(row);
+    }
+    return rows.get(row - base);
   }
 
   /**
@@ -377,6 +513,9 @@ public final class Table {
     if (fileRows != null && !mutated) {
       return fileRows.rowCount();
     }
+    if (appendOverlay()) {
+      return fileBaseCount() + rows.size();
+    }
     ensureLoaded();
     return rows.size();
   }
@@ -384,6 +523,9 @@ public final class Table {
   public Object[] copyRow(int row) {
     if (fileRows != null && !mutated) {
       return fileRows.copyRow(row);
+    }
+    if (appendOverlay()) {
+      return overlayRow(row).clone();
     }
     ensureLoaded();
     return rows.get(row).clone();
@@ -397,6 +539,20 @@ public final class Table {
       int n = fileRows.rowCount();
       for (int i = 0; i < n; i++) {
         if (value.equals(fileRows.value(i, column))) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (appendOverlay()) {
+      int n = fileBaseCount();
+      for (int i = 0; i < n; i++) {
+        if (value.equals(fileRows.value(i, column))) {
+          return true;
+        }
+      }
+      for (Object[] row : rows) {
+        if (value.equals(row[column])) {
           return true;
         }
       }
@@ -423,6 +579,9 @@ public final class Table {
   public Object value(int row, int column) {
     if (fileRows != null && !mutated) {
       return fileRows.value(row, column);
+    }
+    if (appendOverlay()) {
+      return overlayRow(row)[column];
     }
     ensureLoaded();
     return rows.get(row)[column];
@@ -533,8 +692,15 @@ public final class Table {
   }
 
   public Place place(Object[] raw, InsertMode mode, int[] conflictTarget) {
-    materializeForWrite();
-    markMutated();
+    ensureLoaded();
+    // Prefer append-over-file for large sidecars; fall back to full materialize only when
+    // the table is already a pure in-memory row list (or UPSERT needs positioned replace).
+    if (fileRows != null && (mode == InsertMode.APPEND || mode == InsertMode.IGNORE)) {
+      markMutated(true);
+    } else {
+      materializeForWrite();
+      markMutated();
+    }
     Object[] row = checkValues(raw, true);
     if (mode == InsertMode.UPSERT && (conflictTarget == null || !hasUnique(conflictTarget))) {
       throw new SqlException("ON CONFLICT clause does not match a unique constraint: " + name);
@@ -562,8 +728,9 @@ public final class Table {
       return Place.CONFLICT;
     }
     assignIdentity(row);
+    int ordinal = fileBaseCount() + rows.size();
     rows.add(row);
-    indexRow(row, rows.size() - 1);
+    indexRow(row, ordinal);
     return Place.INSERTED;
   }
 
@@ -577,8 +744,7 @@ public final class Table {
   }
 
   public void replace(int row, Object[] values) {
-    materializeForWrite();
-    markMutated();
+    ensureLoaded();
     Object[] checked = checkValues(values, false);
     for (UniqueKey key : uniqueKeys) {
       if (skips(key, checked)) {
@@ -589,6 +755,21 @@ public final class Table {
       }
     }
     noteIdentity(checked);
+    if (fileRows != null) {
+      markMutated(true);
+      Object[] previous = overlayRow(row);
+      unindexRow(previous, row);
+      int base = fileBaseCount();
+      if (row < base) {
+        dirtyRows.put(row, checked);
+      } else {
+        rows.set(row - base, checked);
+      }
+      indexRow(checked, row);
+      return;
+    }
+    materializeForWrite();
+    markMutated();
     unindexRow(rows.get(row), row);
     rows.set(row, checked);
     indexRow(checked, row);
@@ -729,7 +910,7 @@ public final class Table {
       specs.add(new IndexSpec(map.columns.clone(), map.partial, map.unique));
     }
     // Keep deferred / file-backed tables lazy across transaction snapshots.
-    if (deferredLoad != null || (fileRows != null && rows.isEmpty() && !mutated)) {
+    if (deferredLoad != null || (fileRows != null && rows.isEmpty() && dirtyRows.isEmpty() && !mutated)) {
       return new State(
           name,
           sql,
@@ -737,6 +918,7 @@ public final class Table {
           primaryKey.clone(),
           integerPkIndex,
           List.of(),
+          Map.of(),
           nextId,
           keys,
           specs,
@@ -744,6 +926,32 @@ public final class Table {
           deferredLoad,
           sourceRootPage,
           mutated,
+          overlayClean,
+          fileRows,
+          sidecarPath);
+    }
+    // Append-overlay: keep fileRows + dirty map + append rows (do not drop the mmap base).
+    if (fileRows != null) {
+      Map<Integer, Object[]> dirty = new HashMap<>(dirtyRows.size());
+      for (Map.Entry<Integer, Object[]> e : dirtyRows.entrySet()) {
+        dirty.put(e.getKey(), e.getValue());
+      }
+      return new State(
+          name,
+          sql,
+          List.copyOf(columns),
+          primaryKey.clone(),
+          integerPkIndex,
+          new ArrayList<>(rows),
+          dirty,
+          nextId,
+          keys,
+          specs,
+          List.copyOf(foreignKeys),
+          null,
+          sourceRootPage,
+          mutated,
+          overlayClean,
           fileRows,
           sidecarPath);
     }
@@ -756,6 +964,7 @@ public final class Table {
         primaryKey.clone(),
         integerPkIndex,
         copy,
+        Map.of(),
         nextId,
         keys,
         specs,
@@ -763,6 +972,7 @@ public final class Table {
         null,
         sourceRootPage,
         mutated,
+        overlayClean,
         null,
         sidecarPath);
   }
@@ -786,14 +996,24 @@ public final class Table {
       indexMaps.add(new IndexMap(spec.columns.clone(), spec.partial, spec.unique));
     }
     rows.clear();
+    dirtyRows.clear();
     primaryIndex.clear();
     primaryIndexBuilt = false;
     deferredLoad = state.deferredLoad;
     sourceRootPage = state.sourceRootPage;
     mutated = state.mutated;
+    overlayClean = state.overlayClean;
     fileRows = state.fileRows;
     sidecarPath = state.sidecarPath;
-    if (deferredLoad != null || fileRows != null) {
+    if (deferredLoad != null) {
+      return;
+    }
+    if (fileRows != null) {
+      dirtyRows.putAll(state.dirtyRows);
+      rows.addAll(state.rows);
+      if (mutated) {
+        rebuildAllIndexes();
+      }
       return;
     }
     rows.addAll(state.rows);
@@ -1007,6 +1227,12 @@ public final class Table {
       map.multiRows.clear();
       map.populated = false;
     }
+    // Append-overlay / dirty-over-file: leave indexes lazy so populateIndexIfNeeded walks the
+    // full file base + overlay. Indexing only {@link #rows} and marking populated=true hides
+    // millions of sidecar rows (symptoms: every GroupID count becomes 0).
+    if (fileRows != null) {
+      return;
+    }
     for (int i = 0; i < rows.size(); i++) {
       indexRow(rows.get(i), i);
     }
@@ -1022,32 +1248,99 @@ public final class Table {
     if (map.populated) {
       return;
     }
-    // Build off-lock so concurrent readers / ratio-analyze do not deadlock with Engine RW locks.
-    Map<Object, Integer> unique = map.unique ? new HashMap<>() : null;
-    Map<Object, ArrayList<Integer>> multi = map.unique ? null : new HashMap<>();
-    if (fileRows != null && !mutated && rows.isEmpty()) {
-      int n = fileRows.rowCount();
-      for (int i = 0; i < n; i++) {
-        indexOneInto(map, fileRows.peekRow(i), i, unique, multi);
-      }
-    } else {
-      ensureLoaded();
-      for (int i = 0; i < rows.size(); i++) {
-        indexOneInto(map, rows.get(i), i, unique, multi);
-      }
-    }
-    synchronized (this) {
+    // Single-flight per index: concurrent queries needing the same posting wait for one build
+    // instead of racing duplicate full-table scans (thundering herd when a report page fires
+    // several identical queries at once). Build still runs off the table/Engine locks.
+    synchronized (map) {
       if (map.populated) {
         return;
       }
-      if (map.unique) {
-        map.uniqueRows.clear();
-        map.uniqueRows.putAll(unique);
+      Map<Object, Integer> unique = map.unique ? new HashMap<>() : null;
+      Map<Object, ArrayList<Integer>> multi = map.unique ? null : new HashMap<>();
+      boolean fromCache = false;
+      if (fileRows != null && !mutated && rows.isEmpty() && dirtyRows.isEmpty()) {
+        java.nio.file.Path cacheFile = postingCacheFile(map);
+        long[] stamp = cacheFile == null ? null : postingSourceStamp();
+        int n = fileRows.rowCount();
+        if (stamp != null) {
+          Map<Object, ArrayList<Integer>> cached =
+              PostingCache.load(cacheFile, n, stamp[0], stamp[1]);
+          if (cached != null) {
+            multi = cached;
+            fromCache = true;
+          }
+        }
+        if (!fromCache) {
+          for (int i = 0; i < n; i++) {
+            indexOneInto(map, fileRows.peekRow(i), i, unique, multi);
+          }
+          if (stamp != null && !map.unique) {
+            PostingCache.save(cacheFile, multi, n, stamp[0], stamp[1]);
+          }
+        }
+      } else if (fileRows != null) {
+        // Dirty/append overlay: index base via overlayRow (applies dirty) then appends.
+        int n = fileBaseCount();
+        for (int i = 0; i < n; i++) {
+          indexOneInto(map, overlayRow(i), i, unique, multi);
+        }
+        for (int i = 0; i < rows.size(); i++) {
+          indexOneInto(map, rows.get(i), n + i, unique, multi);
+        }
       } else {
-        map.multiRows.clear();
-        map.multiRows.putAll(multi);
+        ensureLoaded();
+        for (int i = 0; i < rows.size(); i++) {
+          indexOneInto(map, rows.get(i), i, unique, multi);
+        }
       }
-      map.populated = true;
+      synchronized (this) {
+        if (map.populated) {
+          return;
+        }
+        if (map.unique) {
+          map.uniqueRows.clear();
+          map.uniqueRows.putAll(unique);
+        } else {
+          map.multiRows.clear();
+          map.multiRows.putAll(multi);
+        }
+        map.populated = true;
+      }
+    }
+  }
+
+  /**
+   * Persist / replay location for this index's posting, or {@code null} when not cacheable.
+   * Non-unique equality postings on clean sidecar-backed tables qualify: single-column ratio-winner
+   * postings and multi-column composite auto-indexes — both are the multi-million-row scans worth
+   * skipping across process restarts.
+   */
+  private java.nio.file.Path postingCacheFile(IndexMap map) {
+    if (map.unique || map.partial >= 0 || ratioMetaDir == null || sidecarPath == null) {
+      return null;
+    }
+    if (map.columns.length == 1 && !isRatioWinner(map.columns[0])) {
+      return null;
+    }
+    StringBuilder label = new StringBuilder();
+    for (int column : map.columns) {
+      if (label.length() > 0) {
+        label.append('+');
+      }
+      label.append(columns.get(column).name());
+    }
+    return PostingCache.file(ratioMetaDir, name, label.toString());
+  }
+
+  /** {size, mtimeMillis} of the sidecar source, or {@code null} when unreadable. */
+  private long[] postingSourceStamp() {
+    try {
+      return new long[] {
+        java.nio.file.Files.size(sidecarPath),
+        java.nio.file.Files.getLastModifiedTime(sidecarPath).toMillis()
+      };
+    } catch (java.io.IOException ex) {
+      return null;
     }
   }
 
@@ -1255,6 +1548,7 @@ public final class Table {
     private final int[] primaryKey;
     private final int integerPkIndex;
     private final List<Object[]> rows;
+    private final Map<Integer, Object[]> dirtyRows;
     private final long nextId;
     private final List<UniqueKey> keys;
     private final List<IndexSpec> indexSpecs;
@@ -1262,6 +1556,7 @@ public final class Table {
     private final Runnable deferredLoad;
     private final int sourceRootPage;
     private final boolean mutated;
+    private final boolean overlayClean;
     private final FileBackedRows fileRows;
     private final java.nio.file.Path sidecarPath;
 
@@ -1272,6 +1567,7 @@ public final class Table {
         int[] primaryKey,
         int integerPkIndex,
         List<Object[]> rows,
+        Map<Integer, Object[]> dirtyRows,
         long nextId,
         List<UniqueKey> keys,
         List<IndexSpec> indexSpecs,
@@ -1279,6 +1575,7 @@ public final class Table {
         Runnable deferredLoad,
         int sourceRootPage,
         boolean mutated,
+        boolean overlayClean,
         FileBackedRows fileRows,
         java.nio.file.Path sidecarPath) {
       this.name = name;
@@ -1287,6 +1584,7 @@ public final class Table {
       this.primaryKey = primaryKey;
       this.integerPkIndex = integerPkIndex;
       this.rows = rows;
+      this.dirtyRows = dirtyRows;
       this.nextId = nextId;
       this.keys = keys;
       this.indexSpecs = indexSpecs;
@@ -1294,6 +1592,7 @@ public final class Table {
       this.deferredLoad = deferredLoad;
       this.sourceRootPage = sourceRootPage;
       this.mutated = mutated;
+      this.overlayClean = overlayClean;
       this.fileRows = fileRows;
       this.sidecarPath = sidecarPath;
     }

@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -63,7 +64,7 @@ public final class Btree {
       master.add(new MasterRow("index", index.name(), index.table(), root, index.sql()));
     }
     writeMaster(image, master);
-    SqliteHeader.putU32(image.page(1), 28, image.pages.size());
+    SqliteHeader.putU32(image.page(1), 28, image.pageCount());
     return image.toArray();
   }
 
@@ -79,7 +80,7 @@ public final class Btree {
     Image image = new Image();
     int root = copyTree(image, source, pageSize, entry.root, new HashMap<>());
     writeMaster(image, List.of(new MasterRow("table", entry.name, entry.name, root, entry.sql)));
-    SqliteHeader.putU32(image.page(1), 28, image.pages.size());
+    SqliteHeader.putU32(image.page(1), 28, image.pageCount());
     return image.toArray();
   }
 
@@ -89,10 +90,85 @@ public final class Btree {
       throw new SqlException("table " + table.name() + " has no CREATE SQL for sidecar write");
     }
     Image image = new Image();
-    int root = writeTable(image, cells(table));
+    // Stream rows into leaf pages — do not hold every encoded cell (large GL sidecars OOM).
+    int root = writeTableStreaming(image, table);
     writeMaster(image, List.of(new MasterRow("table", table.name(), table.name(), root, table.sql())));
-    SqliteHeader.putU32(image.page(1), 28, image.pages.size());
+    SqliteHeader.putU32(image.page(1), 28, image.pageCount());
     return image.toArray();
+  }
+
+  /**
+   * Write a mutated sidecar directly to {@code path}, spilling btree pages to disk so multi-million
+   * row GL tables do not retain every page in the heap.
+   */
+  public static void writeSingleTableFile(java.nio.file.Path path, Table table) {
+    if (table.sql() == null) {
+      throw new SqlException("table " + table.name() + " has no CREATE SQL for sidecar write");
+    }
+    try {
+      java.nio.file.Files.deleteIfExists(path);
+    } catch (java.io.IOException ignored) {
+    }
+    Image image = Image.spillTo(path);
+    try {
+      int root = writeTableStreaming(image, table);
+      writeMaster(image, List.of(new MasterRow("table", table.name(), table.name(), root, table.sql())));
+      SqliteHeader.putU32(image.page(1), 28, image.pageCount());
+      image.flushAll();
+    } finally {
+      image.close();
+    }
+  }
+
+  /**
+   * Pack {@code table} rows into btree leaves one page at a time. Peak heap is roughly one leaf
+   * page of cells plus the current decoded row — not the whole table.
+   */
+  private static int writeTableStreaming(Image image, Table table) {
+    int key = -1;
+    boolean integerKey = false;
+    for (int column = 0; column < table.columns().size(); column++) {
+      if (table.assignsIdentity(column)) {
+        integerKey = true;
+        key = column;
+      }
+    }
+    List<ChildRef> children = new ArrayList<>();
+    List<LeafCell> current = new ArrayList<>();
+    int used = 8;
+    int n = table.rowCount();
+    for (int row = 0; row < n; row++) {
+      Object[] values = table.copyRow(row);
+      long rowId = row + 1L;
+      if (integerKey && values[key] instanceof Long id) {
+        rowId = id;
+      }
+      LeafCell cell = new LeafCell(rowId, RecordCodec.encodeRecord(values));
+      int cost = 2 + onPage(cell);
+      if (!current.isEmpty() && used + cost > Pager.PAGE_SIZE) {
+        int page = image.allocate();
+        writeLeaf(image.page(page), current, 0, image);
+        children.add(new ChildRef(page, current.get(0).rowId));
+        current = new ArrayList<>();
+        used = 8;
+      }
+      current.add(cell);
+      used += cost;
+    }
+    if (current.isEmpty() && children.isEmpty()) {
+      int page = image.allocate();
+      writeLeaf(image.page(page), List.of(), 0, image);
+      return page;
+    }
+    if (children.isEmpty()) {
+      int page = image.allocate();
+      writeLeaf(image.page(page), current, 0, image);
+      return page;
+    }
+    int page = image.allocate();
+    writeLeaf(image.page(page), current, 0, image);
+    children.add(new ChildRef(page, current.get(0).rowId));
+    return writeInteriorRoot(image, children, 0);
   }
 
   /** Locate a table's master row (type/name/table/root/sql) in a sqlite image. */
@@ -132,7 +208,7 @@ public final class Btree {
       out.add(new MasterRow(entry.type, entry.name, entry.table, root, entry.sql));
     }
     writeMaster(image, out);
-    SqliteHeader.putU32(image.page(1), 28, image.pages.size());
+    SqliteHeader.putU32(image.page(1), 28, image.pageCount());
     return image.toArray();
   }
 
@@ -639,23 +715,136 @@ public final class Btree {
   private record MasterRow(String type, String name, String table, int root, String sql) {}
 
   private static final class Image {
-    private final List<byte[]> pages = new ArrayList<>();
+    private final List<byte[]> pages;
+    private final java.nio.file.Path spillPath;
+    private java.io.RandomAccessFile spill;
+    private int spillPageCount;
+    /** Hot pages kept in RAM when spilling; flushed on eviction / close. */
+    private final LinkedHashMap<Integer, byte[]> hot =
+        new LinkedHashMap<>(64, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<Integer, byte[]> eldest) {
+            if (spill == null || size() <= 48) {
+              return false;
+            }
+            writeSpillPage(eldest.getKey(), eldest.getValue());
+            return true;
+          }
+        };
 
     private Image() {
+      this.pages = new ArrayList<>();
+      this.spillPath = null;
       pages.add(Pager.emptyDatabase());
     }
 
+    private Image(java.nio.file.Path spillPath) {
+      this.pages = null;
+      this.spillPath = spillPath;
+      try {
+        this.spill = new java.io.RandomAccessFile(spillPath.toFile(), "rw");
+        byte[] header = Pager.emptyDatabase();
+        spill.setLength(Pager.PAGE_SIZE);
+        spill.seek(0);
+        spill.write(header);
+        spillPageCount = 1;
+        hot.put(1, header);
+      } catch (java.io.IOException ex) {
+        throw new SqlException("unable to open spill image " + spillPath + ": " + ex.getMessage());
+      }
+    }
+
+    static Image spillTo(java.nio.file.Path path) {
+      return new Image(path);
+    }
+
     private int allocate() {
+      if (spill != null) {
+        spillPageCount++;
+        byte[] page = new byte[Pager.PAGE_SIZE];
+        writeSpillPage(spillPageCount, page);
+        hot.put(spillPageCount, page);
+        return spillPageCount;
+      }
       pages.add(new byte[Pager.PAGE_SIZE]);
       return pages.size();
     }
 
     private byte[] page(int pageNumber) {
+      if (spill != null) {
+        byte[] cached = hot.get(pageNumber);
+        if (cached != null) {
+          return cached;
+        }
+        byte[] page = readSpillPage(pageNumber);
+        hot.put(pageNumber, page);
+        return page;
+      }
       return pages.get(pageNumber - 1);
     }
 
+    private int pageCount() {
+      return spill != null ? spillPageCount : pages.size();
+    }
+
     private byte[][] toArray() {
+      if (spill != null) {
+        throw new SqlException("spill image must be written via flushAll, not toArray");
+      }
       return pages.toArray(byte[][]::new);
+    }
+
+    private void flushAll() {
+      if (spill == null) {
+        return;
+      }
+      for (Map.Entry<Integer, byte[]> e : hot.entrySet()) {
+        writeSpillPage(e.getKey(), e.getValue());
+      }
+      try {
+        spill.getFD().sync();
+      } catch (java.io.IOException ex) {
+        throw new SqlException("unable to sync spill image: " + ex.getMessage());
+      }
+    }
+
+    private void close() {
+      if (spill == null) {
+        return;
+      }
+      try {
+        flushAll();
+        spill.close();
+      } catch (java.io.IOException ex) {
+        throw new SqlException("unable to close spill image: " + ex.getMessage());
+      } finally {
+        spill = null;
+        hot.clear();
+      }
+    }
+
+    private void writeSpillPage(int pageNumber, byte[] page) {
+      try {
+        long offset = (long) (pageNumber - 1) * Pager.PAGE_SIZE;
+        if (spill.length() < offset + Pager.PAGE_SIZE) {
+          spill.setLength(offset + Pager.PAGE_SIZE);
+        }
+        spill.seek(offset);
+        spill.write(page);
+      } catch (java.io.IOException ex) {
+        throw new SqlException("unable to write spill page " + pageNumber + ": " + ex.getMessage());
+      }
+    }
+
+    private byte[] readSpillPage(int pageNumber) {
+      try {
+        byte[] page = new byte[Pager.PAGE_SIZE];
+        spill.seek((long) (pageNumber - 1) * Pager.PAGE_SIZE);
+        spill.readFully(page);
+        return page;
+      } catch (java.io.IOException ex) {
+        throw new SqlException("unable to read spill page " + pageNumber + ": " + ex.getMessage());
+      }
     }
   }
 }

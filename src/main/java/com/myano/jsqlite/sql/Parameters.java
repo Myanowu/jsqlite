@@ -53,8 +53,12 @@ public final class Parameters {
 
   private static int countInsert(Insert insert) {
     int count = 0;
-    for (Expr value : insert.values()) {
-      count += countExpr(value);
+    if (insert.select() != null) {
+      count += countSelect(insert.select());
+    } else {
+      for (Expr value : insert.values()) {
+        count += countExpr(value);
+      }
     }
     if (insert.upsert() != null) {
       for (Assign assign : insert.upsert().assignments()) {
@@ -133,8 +137,13 @@ public final class Parameters {
       }
       case ScalarSubquery sub -> countSelect(sub.query());
       case Ast.SumExpr sum -> countExpr(sum.expr());
+      case Ast.MaxExpr max -> countExpr(max.expr());
       case Ast.CastExpr cast -> countExpr(cast.value());
       case Ast.AbsExpr abs -> countExpr(abs.value());
+      case Ast.LeftExpr left -> countExpr(left.value()) + countExpr(left.length());
+      case Ast.RtrimExpr rtrim -> countExpr(rtrim.value());
+      case Ast.LtrimExpr ltrim -> countExpr(ltrim.value());
+      case Ast.Arith arith -> countExpr(arith.left()) + countExpr(arith.right());
     };
   }
 

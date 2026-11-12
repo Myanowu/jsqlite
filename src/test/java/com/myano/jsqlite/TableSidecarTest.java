@@ -78,6 +78,100 @@ class TableSidecarTest {
   }
 
   @Test
+  void overlayAppendDoesNotHideBaseGroupSeeks() throws Exception {
+    Path file = Files.createTempFile("jsqlite-ovl-seek", ".jsqlite");
+    Files.deleteIfExists(file);
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate(
+          "CREATE TABLE dtl (Company TEXT, GroupID TEXT, JournalNum INTEGER, PRIMARY KEY (Company, GroupID, JournalNum))");
+      for (int i = 1; i <= 100; i++) {
+        statement.executeUpdate("INSERT INTO dtl VALUES ('ELCSS', 'G" + (i % 5) + "', " + i + ")");
+      }
+    }
+    Path sidecar = Database.splitTable(file, "dtl");
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate("INSERT INTO dtl VALUES ('ELCSS', 'NEW', 999)");
+    }
+    assertTrue(Files.isRegularFile(Path.of(sidecar + ".ovl")));
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      try (ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM dtl WHERE GroupID = 'G1'")) {
+        assertTrue(rs.next());
+        assertEquals(20L, rs.getLong(1));
+      }
+      try (ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM dtl WHERE GroupID = 'NEW'")) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong(1));
+      }
+      try (ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM dtl")) {
+        assertTrue(rs.next());
+        assertEquals(101L, rs.getLong(1));
+      }
+    } finally {
+      Files.deleteIfExists(Path.of(sidecar + ".ovl"));
+      Files.deleteIfExists(sidecar);
+      Files.deleteIfExists(
+          Path.of(file.toAbsolutePath().normalize() + ".sidecars").resolve("manifest"));
+      try {
+        Files.deleteIfExists(Path.of(file.toAbsolutePath().normalize() + ".sidecars"));
+      } catch (Exception ignored) {
+      }
+      Files.deleteIfExists(file);
+    }
+  }
+
+  @Test
+  void appendToLargeSidecarUsesOverlayNotFullRewrite() throws Exception {
+    Path file = Files.createTempFile("jsqlite-sidecar-ovl", ".jsqlite");
+    Files.deleteIfExists(file);
+    Path sidecar;
+    Path overlay;
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate(
+          "CREATE TABLE dtl (Company TEXT, JournalNum INTEGER, LineNum INTEGER, Amount INTEGER, PRIMARY KEY (Company, JournalNum, LineNum))");
+      for (int i = 1; i <= 500; i++) {
+        statement.executeUpdate("INSERT INTO dtl VALUES ('ELCSS', 1, " + i + ", " + i + ")");
+      }
+    }
+    sidecar = Database.splitTable(file, "dtl");
+    long baseSize = Files.size(sidecar);
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate("INSERT INTO dtl VALUES ('ELCSS', 2, 1, 99)");
+      statement.executeUpdate("INSERT INTO dtl VALUES ('ELCSS', 2, 2, 100)");
+    }
+    overlay = Path.of(sidecar + ".ovl");
+    assertTrue(Files.isRegularFile(overlay), "small append should write .ovl companion");
+    assertEquals(baseSize, Files.size(sidecar), "base sidecar must stay untouched");
+    assertTrue(Files.size(overlay) < baseSize / 2, "overlay must be much smaller than base");
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      try (ResultSet count = statement.executeQuery("SELECT COUNT(*) FROM dtl")) {
+        assertTrue(count.next());
+        assertEquals(502L, count.getLong(1));
+      }
+      try (ResultSet sum =
+          statement.executeQuery("SELECT SUM(Amount) FROM dtl WHERE JournalNum = 2")) {
+        assertTrue(sum.next());
+        assertEquals(199L, sum.getLong(1));
+      }
+    } finally {
+      Files.deleteIfExists(overlay);
+      Files.deleteIfExists(sidecar);
+      Files.deleteIfExists(
+          Path.of(file.toAbsolutePath().normalize() + ".sidecars").resolve("manifest"));
+      try {
+        Files.deleteIfExists(Path.of(file.toAbsolutePath().normalize() + ".sidecars"));
+      } catch (Exception ignored) {
+      }
+      Files.deleteIfExists(file);
+    }
+  }
+
+  @Test
   void pragmaSplitWhileOpenOverlaysImmediately() throws Exception {
     Path file = Files.createTempFile("jsqlite-sidecar-pragma", ".jsqlite");
     Files.deleteIfExists(file);
