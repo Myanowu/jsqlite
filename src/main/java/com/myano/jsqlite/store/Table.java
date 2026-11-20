@@ -1349,21 +1349,26 @@ public final class Table {
       return;
     }
     Map<Object, Integer> built = new HashMap<>();
-    if (fileRows != null && !mutated && rows.isEmpty()) {
+    if (fileRows != null && !mutated && rows.isEmpty() && dirtyRows.isEmpty()) {
       int n = fileRows.rowCount();
       for (int i = 0; i < n; i++) {
-        Object mapKey = keyOfRow(fileRows.peekRow(i), primaryKey);
-        if (mapKey != null) {
-          built.put(mapKey, i);
-        }
+        putPrimaryKey(built, fileRows.peekRow(i), i);
+      }
+    } else if (fileRows != null) {
+      // Append/dirty overlay: index the file base (with dirty cells) and then appended rows.
+      // Indexing only {@link #rows} hides every pre-existing primary key, so WHERE id=? misses
+      // rows that a full scan still returns.
+      int n = fileBaseCount();
+      for (int i = 0; i < n; i++) {
+        putPrimaryKey(built, overlayRow(i), i);
+      }
+      for (int i = 0; i < rows.size(); i++) {
+        putPrimaryKey(built, rows.get(i), n + i);
       }
     } else {
       ensureLoaded();
       for (int i = 0; i < rows.size(); i++) {
-        Object mapKey = keyOfRow(rows.get(i), primaryKey);
-        if (mapKey != null) {
-          built.put(mapKey, i);
-        }
+        putPrimaryKey(built, rows.get(i), i);
       }
     }
     synchronized (this) {
@@ -1480,6 +1485,13 @@ public final class Table {
       parts[i] = part;
     }
     return List.copyOf(Arrays.asList(parts));
+  }
+
+  private void putPrimaryKey(Map<Object, Integer> index, Object[] row, int ordinal) {
+    Object mapKey = keyOfRow(row, primaryKey);
+    if (mapKey != null) {
+      index.put(mapKey, ordinal);
+    }
   }
 
   /** Key values already in index column order. */

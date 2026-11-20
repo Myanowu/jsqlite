@@ -396,6 +396,43 @@ class JdbcContractTest {
     }
   }
 
+  @Test
+  void primaryKeySeekFindsFileRowsAfterAppend() throws Exception {
+    Path file = Files.createTempFile("jsqlite-pk-overlay", ".sqlite");
+    Files.deleteIfExists(file);
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)");
+      statement.executeUpdate("INSERT INTO projects VALUES (1, 'alpha')");
+      statement.executeUpdate("INSERT INTO projects VALUES (2, 'beta')");
+    }
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file);
+        Statement statement = connection.createStatement()) {
+      // Append before any primary-key seek so the index is built over the overlay.
+      statement.executeUpdate("INSERT INTO projects VALUES (3, 'gamma')");
+      try (ResultSet listed = statement.executeQuery("SELECT id FROM projects ORDER BY id")) {
+        assertTrue(listed.next());
+        assertEquals(1, listed.getInt(1));
+        assertTrue(listed.next());
+        assertEquals(2, listed.getInt(1));
+        assertTrue(listed.next());
+        assertEquals(3, listed.getInt(1));
+      }
+      try (ResultSet byId = statement.executeQuery("SELECT name FROM projects WHERE id = 1")) {
+        assertTrue(byId.next());
+        assertEquals("alpha", byId.getString(1));
+      }
+      try (ResultSet added = statement.executeQuery("SELECT name FROM projects WHERE id = 3")) {
+        assertTrue(added.next());
+        assertEquals("gamma", added.getString(1));
+      }
+    } finally {
+      Files.deleteIfExists(Path.of(file.toString() + "-wal"));
+      Files.deleteIfExists(Path.of(file.toString() + "-shm"));
+      Files.deleteIfExists(file);
+    }
+  }
+
   private static Connection memory() throws SQLException {
     Path file = Path.of(System.getProperty("java.io.tmpdir"), "jsqlite-mem-" + System.nanoTime() + ".sqlite");
     return DriverManager.getConnection("jdbc:jsqlite:" + file);
