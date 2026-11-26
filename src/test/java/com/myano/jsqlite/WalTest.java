@@ -41,6 +41,40 @@ class WalTest {
   }
 
   @Test
+  void secondStatementSurvivesUncheckpointedWal() throws Exception {
+    Path file = Files.createTempFile("jsqlite-wal-reattach", ".sqlite");
+    Files.deleteIfExists(file);
+    Path savedMain = Files.createTempFile("jsqlite-wal-reattach-main", ".sqlite");
+    Path savedWal = Files.createTempFile("jsqlite-wal-reattach-wal", ".bin");
+    Files.deleteIfExists(savedMain);
+    Files.deleteIfExists(savedWal);
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file + "?journal_mode=WAL");
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
+      statement.executeUpdate("INSERT INTO t (id, name) VALUES (1, 'kept')");
+      assertEquals(4096, Files.size(file));
+      Files.copy(file, savedMain);
+      Files.copy(Path.of(file.toString() + "-wal"), savedWal);
+    }
+    Files.copy(savedMain, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    Files.copy(savedWal, Path.of(file.toString() + "-wal"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    try (Connection again = DriverManager.getConnection("jdbc:jsqlite:" + file + "?journal_mode=WAL");
+        Statement statement = again.createStatement()) {
+      statement.executeUpdate("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, name TEXT)");
+      statement.executeUpdate("CREATE TABLE IF NOT EXISTS u (id INTEGER PRIMARY KEY)");
+      try (ResultSet result = statement.executeQuery("SELECT name FROM t WHERE id = 1")) {
+        assertTrue(result.next());
+        assertEquals("kept", result.getString(1));
+      }
+    }
+    Files.deleteIfExists(Path.of(file.toString() + "-wal"));
+    Files.deleteIfExists(Path.of(file.toString() + "-shm"));
+    Files.deleteIfExists(file);
+    Files.deleteIfExists(savedMain);
+    Files.deleteIfExists(savedWal);
+  }
+
+  @Test
   void secondWriterTimesOutWithBusyTimeout() throws Exception {
     Path file = Files.createTempFile("jsqlite-wal-lock", ".sqlite");
     Files.deleteIfExists(file);

@@ -132,7 +132,13 @@ final class Engine {
       }
     }
     if (needMain) {
-      dataPin = SqliteReader.reattach(path, catalog);
+      if ("wal".equals(journalMode) && pager != null && pager.pageCount() > 0) {
+        // WAL commit appends pages to -wal and leaves the main file untouched until checkpoint.
+        // Rebinding to that main file drops roots that only exist in the committed image.
+        dataPin = SqliteReader.reattach(Pager.flatten(pager.copyPages()), catalog);
+      } else if (!"wal".equals(journalMode)) {
+        dataPin = SqliteReader.reattach(path, catalog);
+      }
     }
     if (!TableSidecars.listed(path).isEmpty()) {
       mountSidecars();

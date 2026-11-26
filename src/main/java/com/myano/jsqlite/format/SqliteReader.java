@@ -100,35 +100,44 @@ public final class SqliteReader {
   public static Pin reattach(Path path, MemoryCatalog catalog) {
     DbImage image = DbImage.ofFile(path);
     try {
-      if (image.byteLength() < HEADER || !matchesMagic(image)) {
-        throw new SqlException("not a sqlite database");
-      }
-      int pageSize = pageSize(image);
-      int reserved = image.get(20) & 0xff;
-      int pageCount = u32(image, 28);
-      int encoding = u32(image, 56);
-      if (encoding != 1) {
-        throw new SqlException("only UTF-8 sqlite databases can be opened");
-      }
-      if (reserved >= pageSize || pageCount < 1 || (long) pageCount * pageSize != image.byteLength()) {
-        throw new SqlException("sqlite page count does not match the file");
-      }
-      SqliteReader reader = new SqliteReader(image, pageSize, reserved, pageCount);
-      for (Master entry : reader.readMasterEntries()) {
-        if (!"table".equals(entry.type) || entry.rootPage <= 1) {
-          continue;
-        }
-        Table table = catalog.find(entry.name);
-        if (table == null || table.isMutated() || table.isSidecar()) {
-          continue;
-        }
-        table.attachFile(image, pageSize, pageSize - reader.usable, entry.rootPage);
-      }
-      return new Pin(reader);
+      return reattach(image, catalog);
     } catch (RuntimeException ex) {
       image.close();
       throw ex;
     }
+  }
+
+  /** Rebind onto a heap image. Used after a WAL commit, when the main file is still the old pages. */
+  public static Pin reattach(byte[] file, MemoryCatalog catalog) {
+    return reattach(DbImage.of(file), catalog);
+  }
+
+  private static Pin reattach(DbImage image, MemoryCatalog catalog) {
+    if (image.byteLength() < HEADER || !matchesMagic(image)) {
+      throw new SqlException("not a sqlite database");
+    }
+    int pageSize = pageSize(image);
+    int reserved = image.get(20) & 0xff;
+    int pageCount = u32(image, 28);
+    int encoding = u32(image, 56);
+    if (encoding != 1) {
+      throw new SqlException("only UTF-8 sqlite databases can be opened");
+    }
+    if (reserved >= pageSize || pageCount < 1 || (long) pageCount * pageSize != image.byteLength()) {
+      throw new SqlException("sqlite page count does not match the file");
+    }
+    SqliteReader reader = new SqliteReader(image, pageSize, reserved, pageCount);
+    for (Master entry : reader.readMasterEntries()) {
+      if (!"table".equals(entry.type) || entry.rootPage <= 1) {
+        continue;
+      }
+      Table table = catalog.find(entry.name);
+      if (table == null || table.isMutated() || table.isSidecar()) {
+        continue;
+      }
+      table.attachFile(image, pageSize, pageSize - reader.usable, entry.rootPage);
+    }
+    return new Pin(reader);
   }
 
   private List<Master> readMasterEntries() {
