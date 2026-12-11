@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Myano.Jsqlite</RootNamespace>
+    <AssemblyName>Jsqlite</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <Description>Pure C# engine matching com.myano.jsqlite. No native SQLite.</Description>
+  </PropertyGroup>
+
+</Project>

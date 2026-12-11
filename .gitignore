@@ -1,6 +1,8 @@
 target/
 dist/
 src18/
+cs/**/bin/
+cs/**/obj/
 .cursor/
 .idea/
 *.iml
