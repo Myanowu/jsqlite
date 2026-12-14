@@ -47,7 +47,7 @@ final class OpenDatabaseDialog extends JDialog {
 
     JLabel title = new JLabel("已有的資料庫");
     title.setFont(title.getFont().deriveFont(Font.BOLD, 18f));
-    JLabel hint = new JLabel("<html>可以打開這次執行裡建立過的資料庫，或磁碟上的 sqlite3 檔。<br>sqlite3 檔以唯讀讀入記憶體，不會寫回。旁邊有 -wal 的庫仍會拒絕。</html>");
+    JLabel hint = new JLabel("<html>可以打開最近用過的資料庫檔、這次執行裡建立過的資料庫，或磁碟上的 sqlite3 檔。<br>sqlite3 檔以唯讀讀入記憶體，不會寫回。旁邊有 -wal 的庫仍會拒絕。</html>");
 
     JScrollPane listScroll = new JScrollPane(list);
     listScroll.setPreferredSize(new Dimension(420, 140));
@@ -70,7 +70,7 @@ final class OpenDatabaseDialog extends JDialog {
     heading.add(title, BorderLayout.NORTH);
     heading.add(hint, BorderLayout.CENTER);
     JPanel body = new JPanel(new BorderLayout(0, 12));
-    body.add(names.isEmpty() ? new JLabel("這次執行裡還沒有資料庫。") : listScroll, BorderLayout.CENTER);
+    body.add(names.isEmpty() ? new JLabel("還沒有最近打開的資料庫。") : listScroll, BorderLayout.CENTER);
     body.add(pathRow, BorderLayout.SOUTH);
     form.add(heading, BorderLayout.NORTH);
     form.add(body, BorderLayout.CENTER);

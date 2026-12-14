@@ -139,6 +139,7 @@ public final class DbAdmin {
       @Override
       public void windowClosing(WindowEvent event) {
         if (confirmDiscard("結束 JSQLite", "結束程式會關掉這次執行裡的資料庫，記憶體裡的資料會消失。要結束嗎？")) {
+          RecentDatabases.save(session.recentFiles());
           session.close();
           frame.dispose();
         }
@@ -425,7 +426,7 @@ public final class DbAdmin {
     if (!confirmDiscard("打開資料庫", "打開另一個資料庫會先離開目前這一個。目前這個還留在這次執行裡。要繼續嗎？")) {
       return;
     }
-    java.nio.file.Path path = new OpenDatabaseDialog(frame, session.databases()).choose();
+    java.nio.file.Path path = new OpenDatabaseDialog(frame, RecentDatabases.choices(session)).choose();
     if (path == null) {
       return;
     }

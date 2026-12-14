@@ -18,6 +18,7 @@ import com.myano.jsqlite.store.IndexDef;
 import com.myano.jsqlite.store.RatioAutoIndex;
 import com.myano.jsqlite.store.TableInfo;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -28,6 +29,8 @@ import java.util.Objects;
 public final class AdminSession implements AutoCloseable {
   private final Parser parser = new Parser();
   private final Map<Path, Database> kept = new LinkedHashMap<>();
+  /** Sqlite files opened this run, most recent first. Flushed when admin exits. */
+  private final List<Path> openedFiles = new ArrayList<>();
   private Database database;
 
   public void create(Path path) {
@@ -41,6 +44,7 @@ public final class AdminSession implements AutoCloseable {
     Database created = Database.open(path);
     kept.put(path, created);
     database = created;
+    touchFile(path);
   }
 
   public void open(Path path) {
@@ -52,6 +56,7 @@ public final class AdminSession implements AutoCloseable {
         previous.close();
       }
       database = opened;
+      touchFile(path);
       return;
     }
     Database existing = kept.get(path);
@@ -67,6 +72,11 @@ public final class AdminSession implements AutoCloseable {
 
   public List<Path> databases() {
     return List.copyOf(kept.keySet());
+  }
+
+  /** Sqlite files opened this run, most recent first. */
+  public List<Path> recentFiles() {
+    return List.copyOf(openedFiles);
   }
 
   public boolean isOpen() {
@@ -207,6 +217,15 @@ public final class AdminSession implements AutoCloseable {
       stored.close();
     }
     kept.clear();
+  }
+
+  private void touchFile(Path path) {
+    if (path == null || !Files.isRegularFile(path)) {
+      return;
+    }
+    Path key = path.toAbsolutePath().normalize();
+    openedFiles.remove(key);
+    openedFiles.add(0, key);
   }
 
   private Database require() {
