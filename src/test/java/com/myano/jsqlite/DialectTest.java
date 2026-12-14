@@ -613,6 +613,29 @@ class DialectTest {
     }
   }
 
+  @Test
+  void trimRemovesLeadingAndTrailingWhitespace() {
+    try (Database db = open()) {
+      db.execute("CREATE TABLE t (id INTEGER, planned_date TEXT)");
+      db.execute("INSERT INTO t VALUES (1, '  2026-01-01  ')");
+      db.execute("INSERT INTO t VALUES (2, '')");
+      db.execute("INSERT INTO t VALUES (3, NULL)");
+      db.execute("INSERT INTO t VALUES (4, '2026-02-01')");
+      assertEquals("2026-01-01", db.query("SELECT TRIM(planned_date) FROM t WHERE id=1").get(0).values().get(0));
+      // id=1 (padded) and id=4; empty string and NULL excluded
+      assertEquals(
+          2L,
+          db.query(
+                  """
+                  SELECT COUNT(*) FROM t
+                  WHERE planned_date IS NOT NULL AND TRIM(planned_date)<>''
+                  """)
+              .get(0)
+              .values()
+              .get(0));
+    }
+  }
+
   private static Database open() {
     return Database.open(Path.of("dialect"));
   }

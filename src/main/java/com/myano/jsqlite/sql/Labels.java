@@ -49,6 +49,7 @@ public final class Labels {
       case Ast.LeftExpr ignored -> "LEFT";
       case Ast.RtrimExpr ignored -> "RTRIM";
       case Ast.LtrimExpr ignored -> "LTRIM";
+      case Ast.TrimExpr ignored -> "TRIM";
       case Ast.Arith arith ->
           switch (arith.op()) {
             case ADD -> "+";

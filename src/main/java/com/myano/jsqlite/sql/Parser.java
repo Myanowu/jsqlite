@@ -1000,6 +1000,12 @@ public final class Parser {
         expect(TokenType.RPAREN);
         return new Ast.LeftExpr(value, length);
       }
+      if (match(TokenType.TRIM)) {
+        expect(TokenType.LPAREN);
+        Expr value = parseExpr();
+        expect(TokenType.RPAREN);
+        return new Ast.TrimExpr(value);
+      }
       if (match(TokenType.RTRIM)) {
         expect(TokenType.LPAREN);
         Expr value = parseExpr();

@@ -184,7 +184,7 @@ public final class Ast {
 
   public sealed interface Expr
       permits LiteralExpr, ColumnRef, Concat, IfNullExpr, Now, Parameter, CaseExpr, ScalarSubquery,
-          SumExpr, MaxExpr, CastExpr, AbsExpr, Arith, LeftExpr, RtrimExpr, LtrimExpr {}
+          SumExpr, MaxExpr, CastExpr, AbsExpr, Arith, LeftExpr, RtrimExpr, LtrimExpr, TrimExpr {}
 
   /**
    * Binary arithmetic {@code left op right} (SQL Server semantics: NULL propagates; {@code +} on
@@ -211,6 +211,9 @@ public final class Ast {
 
   /** SQL Server {@code LTRIM(value)}. Null stays null; trims leading Unicode whitespace. */
   public record LtrimExpr(Expr value) implements Expr {}
+
+  /** SQLite / SQL {@code TRIM(value)}. Null stays null; trims leading and trailing Unicode whitespace. */
+  public record TrimExpr(Expr value) implements Expr {}
 
   /** {@code CAST(value AS type[(length[, scale])])}. Length and scale are {@code -1} when omitted. */
   public record CastExpr(Expr value, String type, int length, int scale) implements Expr {}

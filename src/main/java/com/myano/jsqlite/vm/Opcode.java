@@ -107,6 +107,8 @@ public enum Opcode {
   Rtrim,
   /** r[p1] = LTRIM(r[p2]) — SQL Server leading whitespace trim. */
   Ltrim,
+  /** r[p1] = TRIM(r[p2]) — SQLite/SQL leading+trailing whitespace trim. */
+  Trim,
   /** p2 = 常量池里的聚合寄存器下标。把这些寄存器的当前值记成每个分组的初始值。 */
   GroupTemplate,
   /** 按当前分组键装入该组的聚合寄存器；新分组用初始值。 */

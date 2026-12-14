@@ -77,6 +77,7 @@ public final class Tokenizer {
       Map.entry("ABS", TokenType.ABS),
       Map.entry("RTRIM", TokenType.RTRIM),
       Map.entry("LTRIM", TokenType.LTRIM),
+      Map.entry("TRIM", TokenType.TRIM),
       Map.entry("GETDATE", TokenType.GETDATE),
       Map.entry("HAVING", TokenType.HAVING),
       Map.entry("REFERENCES", TokenType.REFERENCES),

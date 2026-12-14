@@ -90,6 +90,7 @@ public enum TokenType {
   ABS,
   RTRIM,
   LTRIM,
+  TRIM,
   GETDATE,
   HAVING,
   REFERENCES,

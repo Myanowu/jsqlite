@@ -141,6 +141,10 @@ public final class VirtualMachine {
           registers[instruction.p1()] = ltrimValue(registers[instruction.p2()]);
           pc++;
         }
+        case Trim -> {
+          registers[instruction.p1()] = trimValue(registers[instruction.p2()]);
+          pc++;
+        }
         case GroupTemplate -> {
           agg.reset(registers, registerList(program, instruction.p2()));
           pc++;
@@ -703,6 +707,14 @@ public final class VirtualMachine {
       start++;
     }
     return start == 0 ? text : text.substring(start);
+  }
+
+  /** SQLite / SQL {@code TRIM}: null stays null; strips leading and trailing whitespace. */
+  private static Object trimValue(Object value) {
+    if (value == null) {
+      return null;
+    }
+    return rtrimValue(ltrimValue(value));
   }
 
   private static int[] registerList(Program program, int constant) {

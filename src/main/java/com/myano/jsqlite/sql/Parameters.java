@@ -143,6 +143,7 @@ public final class Parameters {
       case Ast.LeftExpr left -> countExpr(left.value()) + countExpr(left.length());
       case Ast.RtrimExpr rtrim -> countExpr(rtrim.value());
       case Ast.LtrimExpr ltrim -> countExpr(ltrim.value());
+      case Ast.TrimExpr trim -> countExpr(trim.value());
       case Ast.Arith arith -> countExpr(arith.left()) + countExpr(arith.right());
     };
   }

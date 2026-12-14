@@ -1579,6 +1579,7 @@ public final class Compiler {
           Math.max(exprMaxSource(left.value(), env), exprMaxSource(left.length(), env));
       case Ast.RtrimExpr rtrim -> exprMaxSource(rtrim.value(), env);
       case Ast.LtrimExpr ltrim -> exprMaxSource(ltrim.value(), env);
+      case Ast.TrimExpr trim -> exprMaxSource(trim.value(), env);
       case Ast.Arith arith ->
           Math.max(exprMaxSource(arith.left(), env), exprMaxSource(arith.right(), env));
       default -> -1;
@@ -1903,6 +1904,10 @@ public final class Compiler {
       case Ast.LtrimExpr ltrim -> {
         int value = emitExpr(asm, ltrim.value(), env);
         asm.emit(Opcode.Ltrim, dest, value, 0);
+      }
+      case Ast.TrimExpr trim -> {
+        int value = emitExpr(asm, trim.value(), env);
+        asm.emit(Opcode.Trim, dest, value, 0);
       }
       case Ast.Arith arith -> {
         int left = emitExpr(asm, arith.left(), env);
@@ -2726,6 +2731,7 @@ public final class Compiler {
       case Ast.LeftExpr left -> references(left.value()) || references(left.length());
       case Ast.RtrimExpr rtrim -> references(rtrim.value());
       case Ast.LtrimExpr ltrim -> references(ltrim.value());
+      case Ast.TrimExpr trim -> references(trim.value());
       case Ast.Arith arith -> references(arith.left()) || references(arith.right());
       default -> false;
     };
@@ -2783,6 +2789,7 @@ public final class Compiler {
           containsAggregateExpr(left.value()) || containsAggregateExpr(left.length());
       case Ast.RtrimExpr rtrim -> containsAggregateExpr(rtrim.value());
       case Ast.LtrimExpr ltrim -> containsAggregateExpr(ltrim.value());
+      case Ast.TrimExpr trim -> containsAggregateExpr(trim.value());
       case Ast.Arith arith ->
           containsAggregateExpr(arith.left()) || containsAggregateExpr(arith.right());
       case CaseExpr cse -> {
@@ -2823,6 +2830,7 @@ public final class Compiler {
       }
       case Ast.RtrimExpr rtrim -> collectSums(rtrim.value(), out);
       case Ast.LtrimExpr ltrim -> collectSums(ltrim.value(), out);
+      case Ast.TrimExpr trim -> collectSums(trim.value(), out);
       case Ast.Arith arith -> {
         collectSums(arith.left(), out);
         collectSums(arith.right(), out);
@@ -2930,6 +2938,7 @@ public final class Compiler {
       }
       case Ast.RtrimExpr rtrim -> collectMaxes(rtrim.value(), out);
       case Ast.LtrimExpr ltrim -> collectMaxes(ltrim.value(), out);
+      case Ast.TrimExpr trim -> collectMaxes(trim.value(), out);
       case Ast.Arith arith -> {
         collectMaxes(arith.left(), out);
         collectMaxes(arith.right(), out);
