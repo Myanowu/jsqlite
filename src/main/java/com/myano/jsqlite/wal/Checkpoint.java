@@ -18,17 +18,25 @@ public final class Checkpoint {
     if (!Files.isRegularFile(wal)) {
       return;
     }
-    byte[] file;
-    try {
-      file = Files.readAllBytes(database);
+    byte[][] pages;
+    try (RandomAccessFile in = new RandomAccessFile(database.toFile(), "r")) {
+      long len = in.length();
+      if (len < Pager.PAGE_SIZE) {
+        throw new SqlException("unable to read " + database + ": database header too short");
+      }
+      byte[] first = new byte[Pager.PAGE_SIZE];
+      in.readFully(first);
+      int pageCount = SqliteHeader.pageCount(first);
+      pages = new byte[pageCount][];
+      if (pageCount > 0) {
+        pages[0] = first;
+      }
+      for (int i = 1; i < pageCount; i++) {
+        pages[i] = new byte[Pager.PAGE_SIZE];
+        in.readFully(pages[i]);
+      }
     } catch (IOException ex) {
       throw new SqlException("unable to read " + database + ": " + ex.getMessage());
-    }
-    int pageCount = SqliteHeader.pageCount(file);
-    byte[][] pages = new byte[pageCount][];
-    for (int i = 0; i < pageCount; i++) {
-      pages[i] = new byte[Pager.PAGE_SIZE];
-      System.arraycopy(file, i * Pager.PAGE_SIZE, pages[i], 0, Pager.PAGE_SIZE);
     }
     byte[][] merged = WalReader.apply(database, pages);
     try (RandomAccessFile out = new RandomAccessFile(database.toFile(), "rw")) {

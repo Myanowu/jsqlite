@@ -378,10 +378,18 @@ public final class VirtualMachine {
 
   private void delete(Cursor[] cursors, Instruction instruction, MemoryCatalog catalog) {
     Cursor cursor = requirePositioned(cursors, instruction.p1());
-    Object[] previous = cursor.table.copyRow(cursor.index);
-    cursor.table.remove(cursor.index);
+    int deleted = cursor.index;
+    Object[] previous = cursor.table.copyRow(deleted);
+    cursor.table.remove(deleted);
     catalog.addChange();
     catalog.checkRemoved(cursor.table, previous);
+    if (cursor.hits != null) {
+      for (int i = cursor.hitPos + 1; i < cursor.hits.length; i++) {
+        if (cursor.hits[i] > deleted) {
+          cursor.hits[i]--;
+        }
+      }
+    }
     cursor.index--;
   }
 

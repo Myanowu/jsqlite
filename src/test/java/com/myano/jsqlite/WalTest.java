@@ -137,6 +137,70 @@ class WalTest {
     Files.deleteIfExists(copy);
   }
 
+  @Test
+  void walAutoCheckpointBoundsWalFileSize() throws Exception {
+    Path file = Files.createTempFile("jsqlite-wal-autockpt", ".sqlite");
+    Files.deleteIfExists(file);
+    try (Connection connection = DriverManager.getConnection("jdbc:jsqlite:" + file + "?journal_mode=WAL");
+        Statement statement = connection.createStatement()) {
+      statement.execute("PRAGMA wal_autocheckpoint = 10");
+      try (ResultSet rs = statement.executeQuery("PRAGMA wal_autocheckpoint")) {
+        assertTrue(rs.next());
+        assertEquals(10L, rs.getLong(1));
+      }
+      statement.executeUpdate("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      for (int i = 1; i <= 30; i++) {
+        statement.executeUpdate("INSERT INTO t (id, v) VALUES (" + i + ", " + i + ")");
+      }
+      long walSize = Files.size(Path.of(file.toString() + "-wal"));
+      assertTrue(walSize < 100_000, "WAL should stay bounded after auto-checkpoint, was " + walSize);
+    }
+    try (Connection again = DriverManager.getConnection("jdbc:jsqlite:" + file + "?journal_mode=WAL");
+        Statement statement = again.createStatement();
+        ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM t")) {
+      assertTrue(rs.next());
+      assertEquals(30L, rs.getLong(1));
+    }
+    Files.deleteIfExists(Path.of(file.toString() + "-wal"));
+    Files.deleteIfExists(Path.of(file.toString() + "-shm"));
+    Files.deleteIfExists(file);
+  }
+
+  @Test
+  void compositeUniqueIndexSurvivesDeletesAndReopen() throws Exception {
+    Path file = Files.createTempFile("jsqlite-uniq-del", ".sqlite");
+    Files.deleteIfExists(file);
+    try (Connection conn = DriverManager.getConnection("jdbc:jsqlite:" + file + "?journal_mode=WAL");
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("CREATE TABLE care_link (caregiver_id INTEGER NOT NULL, user_id INTEGER NOT NULL, UNIQUE (caregiver_id, user_id))");
+      st.executeUpdate("INSERT INTO care_link VALUES (1, 10)");
+      st.executeUpdate("INSERT INTO care_link VALUES (1, 20)");
+      st.executeUpdate("INSERT INTO care_link VALUES (1, 30)");
+      st.executeUpdate("INSERT INTO care_link VALUES (2, 10)");
+    }
+    try (Connection conn = DriverManager.getConnection("jdbc:jsqlite:" + file + "?journal_mode=WAL");
+        Statement st = conn.createStatement()) {
+      // Re-inserting existing pair must still be blocked / ignored after reopen
+      st.executeUpdate("INSERT OR IGNORE INTO care_link VALUES (1, 20)");
+      try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM care_link")) {
+        assertTrue(rs.next());
+        assertEquals(4L, rs.getLong(1));
+      }
+      // Multi-row delete via indexed column
+      st.executeUpdate("DELETE FROM care_link WHERE caregiver_id = 1");
+      try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM care_link")) {
+        assertTrue(rs.next());
+        assertEquals(1L, rs.getLong(1));
+      }
+      // Re-inserting previously deleted pair must succeed, and duplicate must fail
+      st.executeUpdate("INSERT INTO care_link VALUES (1, 20)");
+      assertThrows(java.sql.SQLException.class, () -> st.executeUpdate("INSERT INTO care_link VALUES (1, 20)"));
+    }
+    Files.deleteIfExists(Path.of(file.toString() + "-wal"));
+    Files.deleteIfExists(Path.of(file.toString() + "-shm"));
+    Files.deleteIfExists(file);
+  }
+
   private static boolean xerialPresent() {
     try {
       Class.forName("org.sqlite.JDBC");

@@ -42,6 +42,8 @@ final class Engine {
   boolean foreignKeys;
   /** Default finite wait — 0 means acquire() blocks forever and freezes Tomcat under pool contention. */
   long busyTimeout = 60_000;
+  /** SQLite-compatible auto-checkpoint threshold in WAL frames (0 disables). */
+  int walAutoCheckpoint = 1000;
   /** Keeps the mapped database image alive for deferred table loads. */
   SqliteReader.Pin dataPin;
   /** Sidecar file images mounted into {@link #catalog}. */

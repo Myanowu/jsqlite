@@ -365,32 +365,56 @@ public final class Table {
     }
   }
 
-  /** Pull file-backed / deferred rows into {@code rows} before insert/update/delete. */
+  /** Pull file-backed / deferred rows (plus any dirty/append overlay) into {@code rows}. */
   private void materializeForWrite() {
     ensureLoaded();
-    if (fileRows == null || !rows.isEmpty()) {
+    if (fileRows == null) {
       return;
     }
     FileBackedRows src = fileRows;
+    List<Object[]> appended = rows.isEmpty() ? List.of() : new ArrayList<>(rows);
+    rows.clear();
     fileRows = null;
     loading = true;
     try {
-      boolean indexesReady = primaryIndexBuilt;
+      boolean needPrimary = !primaryIndexBuilt;
+      List<IndexMap> needMaps = new ArrayList<>();
       for (IndexMap map : indexMaps) {
-        if (map.populated) {
-          indexesReady = true;
-          break;
+        if (!map.populated) {
+          needMaps.add(map);
         }
       }
       int n = src.rowCount();
       for (int i = 0; i < n; i++) {
-        rows.add(src.copyRow(i));
-        // Row ordinals stay the same — do not double-fill already-built postings.
-        if (!indexesReady) {
-          indexRow(rows.get(i), i);
+        Object[] dirty = dirtyRows.get(i);
+        Object[] row = dirty != null ? dirty : src.copyRow(i);
+        rows.add(row);
+        if (needPrimary) {
+          Object mapKey = keyOfRow(row, primaryKey);
+          if (mapKey != null) {
+            primaryIndex.put(mapKey, i);
+          }
+        }
+        for (IndexMap map : needMaps) {
+          indexOne(map, row, i);
         }
       }
-      for (IndexMap map : indexMaps) {
+      dirtyRows.clear();
+      for (int j = 0; j < appended.size(); j++) {
+        Object[] row = appended.get(j);
+        int ordinal = n + j;
+        rows.add(row);
+        if (needPrimary) {
+          Object mapKey = keyOfRow(row, primaryKey);
+          if (mapKey != null) {
+            primaryIndex.put(mapKey, ordinal);
+          }
+        }
+        for (IndexMap map : needMaps) {
+          indexOne(map, row, ordinal);
+        }
+      }
+      for (IndexMap map : needMaps) {
         map.populated = true;
       }
       primaryIndexBuilt = true;
@@ -867,6 +891,22 @@ public final class Table {
       }
       sb.append(")");
     }
+    for (UniqueKey key : uniqueKeys) {
+      if (key.partial >= 0 || (primaryKey.length > 0 && sameSet(key.columns, primaryKey))) {
+        continue;
+      }
+      if (key.columns.length == 1 && columns.get(key.columns[0]).unique()) {
+        continue;
+      }
+      sb.append(", UNIQUE (");
+      for (int i = 0; i < key.columns.length; i++) {
+        if (i > 0) {
+          sb.append(", ");
+        }
+        sb.append(columns.get(key.columns[i]).name());
+      }
+      sb.append(")");
+    }
     sb.append(")");
     return sb.toString();
   }
@@ -1186,6 +1226,7 @@ public final class Table {
       }
     }
     if (primaryKey.length > 0 && sameSet(key, primaryKey)) {
+      ensurePrimaryIndex();
       Object mapKey = keyOfRow(row, primaryKey);
       if (mapKey == null) {
         return -1;
@@ -1198,6 +1239,7 @@ public final class Table {
     }
     IndexMap map = findIndexMap(key);
     if (map != null && map.unique) {
+      populateIndexIfNeeded(map);
       Object mapKey = keyOfRow(row, map.columns);
       if (mapKey == null) {
         return -1;
@@ -1208,11 +1250,13 @@ public final class Table {
       }
       return hit;
     }
-    for (int i = 0; i < rows.size(); i++) {
+    int n = rowCount();
+    for (int i = 0; i < n; i++) {
       if (i == ignore) {
         continue;
       }
-      if (keysEqual(rows.get(i), row, key)) {
+      Object[] existing = fileRows != null ? overlayRow(i) : rows.get(i);
+      if (keysEqual(existing, row, key)) {
         return i;
       }
     }

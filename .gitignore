@@ -8,3 +8,8 @@ cs/**/obj/
 *.iml
 *.class
 .DS_Store
+
+*.log
+*.bak
+run_test.ps1
+META-INF/

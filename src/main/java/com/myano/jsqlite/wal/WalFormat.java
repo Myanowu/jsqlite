@@ -3,7 +3,9 @@ package com.myano.jsqlite.wal;
 import com.myano.jsqlite.SqlException;
 import com.myano.jsqlite.format.Pager;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
@@ -145,6 +147,91 @@ final class WalFormat {
     return result;
   }
 
+  static Tail scan(FileChannel channel) throws IOException {
+    long fileSize = channel.size();
+    if (fileSize < HEADER) {
+      throw new SqlException("WAL file is too short");
+    }
+    ByteBuffer hdr = ByteBuffer.allocate(HEADER);
+    channel.position(0);
+    readFully(channel, hdr);
+    byte[] header = hdr.array();
+    int magic = getBe(header, 0);
+    if (magic != MAGIC && magic != 0x377f0683) {
+      throw new SqlException("WAL file has a bad magic number");
+    }
+    boolean little = magic == MAGIC;
+    int version = getBe(header, 4);
+    if (version != VERSION) {
+      throw new SqlException("unsupported WAL version " + version);
+    }
+    int pageSize = getBe(header, 8);
+    if (pageSize == 1) {
+      pageSize = 65536;
+    }
+    if (pageSize != Pager.PAGE_SIZE) {
+      throw new SqlException("unsupported WAL page size " + pageSize);
+    }
+    int salt1 = getBe(header, 16);
+    int salt2 = getBe(header, 20);
+    int[] running = checksum(little, null, header, 0, 24);
+    if (running[0] != getBe(header, 24) || running[1] != getBe(header, 28)) {
+      throw new SqlException("WAL header checksum mismatch");
+    }
+    int frameBytes = FRAME_HEADER + pageSize;
+    byte[] buf = new byte[frameBytes];
+    ByteBuffer frameBuf = ByteBuffer.wrap(buf);
+    long pos = HEADER;
+    long validFrames = 0;
+    long commitEndPos = HEADER;
+    int commitDbSize = 0;
+    while (pos + frameBytes <= fileSize) {
+      frameBuf.clear();
+      if (!readFullyOptional(channel, frameBuf)) {
+        break;
+      }
+      int pageNumber = getBe(buf, 0);
+      int dbSize = getBe(buf, 4);
+      int frameSalt1 = getBe(buf, 8);
+      int frameSalt2 = getBe(buf, 12);
+      int stored0 = getBe(buf, 16);
+      int stored1 = getBe(buf, 20);
+      if (frameSalt1 != salt1 || frameSalt2 != salt2 || pageNumber < 1) {
+        break;
+      }
+      int[] next = checksum(little, running, buf, 0, 8);
+      next = checksum(little, next, buf, FRAME_HEADER, pageSize);
+      if (next[0] != stored0 || next[1] != stored1) {
+        break;
+      }
+      running = next;
+      pos += frameBytes;
+      validFrames++;
+      if (dbSize != 0) {
+        commitEndPos = pos;
+        commitDbSize = dbSize;
+      }
+    }
+    return new Tail(little, salt1, salt2, pos, validFrames, running[0], running[1], commitEndPos, commitDbSize);
+  }
+
+  static void readFully(FileChannel channel, ByteBuffer dst) throws IOException {
+    while (dst.hasRemaining()) {
+      if (channel.read(dst) < 0) {
+        throw new IOException("unexpected EOF");
+      }
+    }
+  }
+
+  static boolean readFullyOptional(FileChannel channel, ByteBuffer dst) throws IOException {
+    while (dst.hasRemaining()) {
+      if (channel.read(dst) < 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static int[] checksum(boolean little, int[] start, byte[] data, int offset, int length) {
     int s0 = start == null ? 0 : start[0];
     int s1 = start == null ? 0 : start[1];
@@ -179,4 +266,15 @@ final class WalFormat {
   }
 
   record Frame(int pageNumber, int dbSize, byte[] page) {}
+
+  record Tail(
+      boolean little,
+      int salt1,
+      int salt2,
+      long validEndPos,
+      long validFrames,
+      int running0,
+      int running1,
+      long commitEndPos,
+      int commitDbSize) {}
 }

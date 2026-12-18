@@ -522,8 +522,12 @@ public final class Database implements AutoCloseable {
     }
     if ("wal".equals(engine.journalMode)) {
       try (LockFile write = LockFile.acquireWrite(path, engine.busyTimeout)) {
-        WalWriter.commit(path, image);
+        long walFrames = WalWriter.commit(path, image);
         engine.pager.replace(image);
+        if (engine.walAutoCheckpoint > 0 && walFrames >= engine.walAutoCheckpoint) {
+          engine.releaseDataPin();
+          Checkpoint.run(path);
+        }
         engine.notePersistedImage();
       }
       // Stream overlay sidecars to .tmp while fileRows mappings are still open.
@@ -993,6 +997,7 @@ public final class Database implements AutoCloseable {
       case "table_info" -> tableInfo(pragma, sql);
       case "freelist_count" -> freelistCount(pragma, sql);
       case "wal_checkpoint" -> walCheckpoint(pragma, sql);
+      case "wal_autocheckpoint" -> walAutoCheckpoint(pragma, sql);
       case "jsqlite_split_table" -> jsqliteSplitTable(pragma, sql);
       case "jsqlite_sidecars" -> jsqliteSidecars(pragma, sql);
       case "jsqlite_ratio_index" -> jsqliteRatioIndex(pragma, sql);
@@ -1113,6 +1118,25 @@ public final class Database implements AutoCloseable {
     List<String> columns = List.of("busy", "log", "checkpointed");
     List<Object> values = List.of(0L, 0L, 0L);
     return Outcome.rows(columns, List.of(new Row(columns, values)));
+  }
+
+  private Outcome walAutoCheckpoint(Pragma pragma, String sql) {
+    if (pragma.argument() != null) {
+      throw new SqlException("unsupported pragma: " + SqlText.snippet(sql));
+    }
+    if (pragma.value() != null) {
+      int frames;
+      try {
+        frames = Integer.parseInt(pragma.value());
+      } catch (NumberFormatException ex) {
+        throw new SqlException("wal_autocheckpoint needs a non-negative integer: " + SqlText.snippet(sql));
+      }
+      if (frames < 0) {
+        throw new SqlException("wal_autocheckpoint needs a non-negative integer: " + SqlText.snippet(sql));
+      }
+      engine.walAutoCheckpoint = frames;
+    }
+    return oneColumn("wal_autocheckpoint", (long) engine.walAutoCheckpoint);
   }
 
   private Outcome journalMode(Pragma pragma, String sql) {
